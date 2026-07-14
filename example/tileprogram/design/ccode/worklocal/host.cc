@@ -1,3 +1,7 @@
+/******************************************************************************
+ * Copyright (C) 2026 Advanced Micro Devices, Inc. All Rights Reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ ******************************************************************************/
 #include "aie_runtime.h"
 #include "aie_runtime_debug.h"
 void host_canonicalized(void *v1, void *v2, void *v3) {
@@ -332,7 +336,7 @@ template <typename... Args> inline void __aie_launch(const char *kernel, aieDim 
 
 /******************************************************************************
  * Copyright (C) 2025 Advanced Micro Devices, Inc. All Rights Reserved.
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  *
  * AIE Programming Model — Middle Ground
  *
