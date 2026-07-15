@@ -1,6 +1,6 @@
 /******************************************************************************
 * Copyright (C) 2025 Advanced Micro Devices, Inc. All Rights Reserved.
-* SPDX-License-Identifier: MIT
+* SPDX-License-Identifier: Apache-2.0
 ******************************************************************************/
 #ifndef dmap_OPS
 #define dmap_OPS
@@ -52,7 +52,7 @@ def dmap_FuncOp : dmapop<"func",[
       $_state.addAttribute("sym_name", Memo);
       $_state.addAttribute("funcType", type);
 
-      // 2. Region 和 Block
+      // 2. Region and block
       auto *bodyRegion = $_state.addRegion();
       Block *bodyBlock = new Block();
       bodyRegion->push_back(bodyBlock);

@@ -1,7 +1,7 @@
 /******************************************************************************
-* Copyright (C) 2025 Advanced Micro Devices, Inc. All Rights Reserved.
-* SPDX-License-Identifier: MIT
-******************************************************************************/
+ * Copyright (C) 2025 Advanced Micro Devices, Inc. All Rights Reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ ******************************************************************************/
 
 #include "routinghwmanager.h"
 #include <iostream>
@@ -24,7 +24,7 @@ void RoutingHWDialect::initialize()  {
     #define GET_OP_LIST
     #include "routinghwop.cc.inc"
         >();
-    // 如果有 Attr / Type：addAttributes<...>(); addTypes<...>();
+    // if there are Attrs / Types: addAttributes<...>(); addTypes<...>();
      addAttributes<
     #define GET_ATTRDEF_LIST
     #include "routinghwattr.cc.inc"

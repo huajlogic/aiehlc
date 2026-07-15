@@ -1,7 +1,7 @@
 /******************************************************************************
-* Copyright (C) 2025 Advanced Micro Devices, Inc. All Rights Reserved.
-* SPDX-License-Identifier: MIT
-******************************************************************************/
+ * Copyright (C) 2025 Advanced Micro Devices, Inc. All Rights Reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ ******************************************************************************/
 
 #include "tilinglinalg.h"
 
@@ -115,12 +115,12 @@ void tilinglinalg::creatematmul(int m, int k, int n) {
     auto outer = builder.create<mlir::transform::TileUsingForallOp>(
       builder.getUnknownLoc(),
       /*target=*/target,
-      /*staticNumThreads=*/numThreads,        // 走“num_threads”那条重载
-      /*spec      =*/mlir::transform::NumThreadsSpec(),    // 绝大多数场景直接 None
-      /*mapping   =*/mapping);            // 可 later attach gpu.block 等
+      /*staticNumThreads=*/numThreads,        // takes the "num_threads" overload
+      /*spec      =*/mlir::transform::NumThreadsSpec(),    // None in almost every case
+      /*mapping   =*/mapping);            // can attach gpu.block etc. later
 
     Value tiledOpH   = outer.getResult(0);      // = %gridTile
-    // Value forallH = outer.getResult(1);      // = %forallGrid（如果需要的话）
+    // Value forallH = outer.getResult(1);      // = %forallGrid (if needed)
 
     builder.create<mlir::transform::TileUsingForallOp>(builder.getUnknownLoc(),
                                       tiledOpH/*target*/,
