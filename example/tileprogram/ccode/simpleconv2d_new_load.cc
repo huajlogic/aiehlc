@@ -2,9 +2,13 @@
  * Copyright (C) 2026 Advanced Micro Devices, Inc. All Rights Reserved.
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
-#include "simpleconv2d_new.h"
+#include "simpleconv2d_new_load.h"
 #pragma aie_debug_level(2 | AIE_DEBUG_FLAG_DISABLE_PARTITIONTEARDOWN | AIE_DMA_ISSUE_COUNT)
 #define USE_SPATIAL_HALO // default
+// The operator, as the math defines it: the TRUE input (224x224x3), not the
+// padded DDR buffer. The compiler derives the padded/channel-aligned layout
+// (230x230x4) from .pad and the int8 32-bit DMA word -- writing 230/4 here would
+// pad twice (OH = (230+6-7)/2+1 = 115).
 constexpr aie::Conv2d conv = {.h = 224, .w = 224, .c = 3, .k = 64, .kh = 7, .kw = 7, .stride = 2, .pad = 3};
 constexpr aie::Mapping map = {
     .space = {aie::split(aie::OH, MESH_ROW),  // mesh rows
@@ -14,104 +18,61 @@ constexpr aie::Mapping map = {
     .hints = {
         .pad = aie::PadMaterialize::DDR, .im2col = aie::Im2col::Dma, .pp_depth = 2, .l1_budget = aie::Bytes{4096}}};
 
+// Triton-style block kernel. Each port names only its data role; the compiler
+// derives the DMA from (conv, map). The kernel computes WHERE its blocks are --
+// from its program ids and loop indices, in element coordinates of each whole
+// tensor -- and loads/stores them:
+//   IFM     [230, 230, 4]  DDR input (pre-padded by conv.pad, channel-aligned)
+//   WEIGHTS [64, 7, 7, 4]  B^T: [oc][kh][kw][c]
+//   OFM     [112, 112, 64] HWC output
+// The DMA still streams the blocks in its fixed order (i outer, j inner), so
+// every load/store must name exactly the block that arrives next; the compiler-
+// derived block descriptors check that (klog "BLKE" on a mismatch).
 __global__(conv, map) void conv2d_spatial(
-    aie::port<input_window_int8 *, aie::IFM> win_a,     // raw slab [halo_slice, W*C] (derived)
-    aie::port<input_window_int8 *, aie::WEIGHTS> win_b, // filter [K, tile_N]
-    aie::port<output_window_int8 *, aie::OFM> win_c     // output [oh_per_row*OW, tile_N]
+    aie::port<input_window_int8 *, aie::IFM> win_a,     // input  block [ih_t, iw_t, c]
+    aie::port<input_window_int8 *, aie::WEIGHTS> win_b, // filter block [oc_t, kh, kw, c]
+    aie::port<output_window_int8 *, aie::OFM> win_c     // output block [oh_t, ow_t, oc_t]
 ) {
-    const int kh_dim = SP_KH;
-    const int kw_dim = SP_KW;
-    const int c_dim = SP_C;
-    const int stride = SP_S;
-    // 2D WIDTH-SPLIT: the conv WIDTH is chunked into on-core rounds (NOT a mesh).
-    const int ow_dim = OW_T;       // per-chunk output cols (28), was SP_OW=112
-    const int oh_per_row = SP_OHR; // OUTPUT_H / HW_ROWS
-    const int k_dim = SP_K;        // KH*KW*C
-    int coreid = get_coreid();
-    int row = coreid & 0x1F; // bits [0:4]  -> 5 bits
-    int col = (coreid >> 16) & 0x7F;
-    // const int out_c_num = aie::get_tile_cols(); // output channel number in this tile 16
-    const int out_c_num = aie::get_arg_per_round_size_in_dim(2, win_c);
+    const int pid_h = aie::program_id(0); // mesh row: which OH band
+    const int pid_c = aie::program_id(1); // mesh col: which OC group
+    const int S = conv.stride, KH = conv.kh, KW = conv.kw;
+    const int C = map.c_align;                         // 4
+    const int OH_T = map.oh_t, OW_T = map.ow_t;        // 7 x 28 output block
+    const int IH_T = map.ih_t, IW_T = map.iw_t;        // 19 x 61 input block (halo)
+    const int OC_T = map.oc_per_core;                  // 16
+    const int TAPS = KH * KW * C; // 196 (not K: simpleconv2d_new_load.h #defines K)
 
-    const int num_a_rounds = aie::get_num_rounds(win_a);
-    const int num_b_rounds = aie::get_num_rounds(win_b);
-    const int num_c_rounds = aie::get_num_rounds(win_c);
-    const int buf_sz_a = aie::get_buffer_size(win_a); // halo_slice * (W*C)
-    const int buf_sz_c = aie::get_buffer_size(win_c);
+    // This core's filters: output channels [pid_c*16, +16), all taps.
+    const int8_t *w = aie::load_buffer(win_b, {pid_c * OC_T, 0, 0, 0}, {OC_T, KH, KW, C});
 
-    // Number of spatial M sub-tiles (slabs) this core processes. Each slab is a.
-    const int m_rounds = aie::get_spatial_multiple_rounds(win_a);
-    // Per-chunk input row width (TILE_W*C). With the 2D width-split each round's
-    const int raw_wc = TILE_W * SP_C;
+    for (int i = 0; i < map.oh_per_core / OH_T; i++) {  // 4 row blocks
+        for (int j = 0; j < map.ow / OW_T; j++) {        // 4 column blocks
+            const int oh0 = pid_h * map.oh_per_core + i * OH_T; // output block origin
+            const int ow0 = j * OW_T;
+            // Its input footprint: rows oh0*S .. +IH_T, cols ow0*S .. +IW_T of the
+            // padded input (the halo overlaps the neighbouring blocks).
+            const int8_t *x = aie::load_buffer(win_a, {oh0 * S, ow0 * S, 0}, {IH_T, IW_T, C});
+            int8_t *y = aie::store_buffer(win_c, {oh0, ow0, pid_c * OC_T}, {OH_T, OW_T, OC_T});
 
-    const int buf_sz_b = aie::get_buffer_size(win_b);
-
-    int8_t slab[buf_sz_a]; // raw input slab [halo_slice, raw_wc]
-    int8_t local_out[oh_per_row * ow_dim * out_c_num];
-
-    // ===== Receive B (filter) ONCE, before the slab loop =====
-    int8_t B_local[num_b_rounds * buf_sz_b];
-    for (int rb = 0; rb < num_b_rounds; rb++) {
-        int8_t *B_ptr = (int8_t *)acquire_input_window(win_b);
-        for (int i = 0; i < buf_sz_b; i++)
-            B_local[rb * buf_sz_b + i] = B_ptr[i];
-        release_input_window(win_b);
-    }
-
-    klog("M_ROU", m_rounds);
-    klog("C_ROUN", num_c_rounds);
-    // ===== M sub-tile loop: one slab -> one output tile per iteration =====
-    for (int mr = 0; mr < m_rounds; mr++) {
-        klog("MRIDX", mr);
-        // ===== Phase 1: receive the raw input slab =====
-        for (int ra = 0; ra < num_a_rounds; ra++) {
-            int8_t *A_ptr = (int8_t *)acquire_input_window(win_a);
-            for (int i = 0; i < buf_sz_a; i++)
-                slab[ra * buf_sz_a + i] = A_ptr[i];
-            release_input_window(win_a);
-        }
-
-        // ===== Phase 2: on-chip windowing (im2col) + matmul (reads B_local) =====
-        for (int oh = 0; oh < oh_per_row; oh++) {
-            for (int ow = 0; ow < ow_dim; ow++) {
-                for (int j = 0; j < out_c_num; j++) {
-                    int16_t sum = 0;
-                    // local im2col: gather KH*KW*C patch from the slab
-                    int kk = 0;
-                    for (int kh = 0; kh < kh_dim; kh++) {
-                        for (int kw = 0; kw < kw_dim; kw++) {
-                            for (int c = 0; c < c_dim; c++) {
-                                int ih = oh * stride + kh;
-                                int iw = ow * stride + kw;
-                                int8_t iv = slab[ih * raw_wc + iw * c_dim + c];
-                                int8_t fv = B_local[j * k_dim + kk];
-                                sum += (int16_t)iv * (int16_t)fv;
-                                kk++;
-                            }
-                        }
+            for (int oh = 0; oh < OH_T; oh++) {
+                for (int ow = 0; ow < OW_T; ow++) {
+                    for (int oc = 0; oc < OC_T; oc++) {
+                        int16_t sum = 0;
+                        int kk = 0;
+                        for (int kh = 0; kh < KH; kh++)
+                            for (int kw = 0; kw < KW; kw++)
+                                for (int c = 0; c < C; c++, kk++)
+                                    sum += (int16_t)x[((oh * S + kh) * IW_T + ow * S + kw) * C + c] *
+                                           (int16_t)w[oc * TAPS + kk];
+                        y[(oh * OW_T + ow) * OC_T + oc] = (int8_t)(sum > 127 ? 127 : (sum < -128 ? -128 : sum));
                     }
-                    if (sum > 127)
-                        sum = 127;
-                    else if (sum < -128)
-                        sum = -128;
-                    // HWC slab [oh,ow,c]: channel j innermost/contiguous, so the
-                    // MM2S stream is (h,w,c) matching the declared output dim
-                    // order. buf_sz_c (=oh_per_row*ow_dim*out_c_num) is unchanged;
-                    // only the linear write order differs from the legacy CHW form.
-                    local_out[(oh * ow_dim + ow) * out_c_num + j] = (int8_t)sum;
                 }
             }
+            aie::release(win_a);
+            aie::commit(win_c);
         }
-
-        // ===== Phase 3: output =====
-        for (int rc = 0; rc < num_c_rounds; rc++) {
-            int8_t *out = (int8_t *)acquire_output_window(win_c);
-            for (int i = 0; i < buf_sz_c; i++)
-                // out[i] = col*10+ row; //local_out[rc * buf_sz_c + i];
-                out[i] = local_out[rc * buf_sz_c + i];
-            release_output_window(win_c);
-        }
-    } // end m_rounds
+    }
+    aie::release(win_b);
 }
 // ═══════════════════════════════════════════════════════════════════════════
 // HOST
