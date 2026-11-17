@@ -315,4 +315,6 @@ The two images have the same composition and colors. The whole-image PSNR is onl
 | benchmark a single kernel | `kacc_bench.sh --gemm` / `--bmm` |
 | see where the time goes | the `LAUNCH split` and `PROF` lines in the board log |
 
+Today in step 5, apart from loading, converting and linking, the offload is done by `build_unet.py` with regex rewrites of the generated `graph_driver.c`, not fully through aiegraph. The plan to make it pure aiegraph calls is in [`docs/plans/2026-11-16-aiegraph-group-offload-design.md`](../../docs/plans/2026-11-16-aiegraph-group-offload-design.md).
+
 Not done yet: the Norms other than softmax (GroupNorm, LayerNorm) are still on the A78 (`--aie …,norm` is on the `unet_m3_int` branch), conv's im2col is still on the A78, data between layers always goes through DDR, every launch is synchronous, and only 16 of the 144 tiles are used.
