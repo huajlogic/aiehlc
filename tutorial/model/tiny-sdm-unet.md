@@ -94,7 +94,7 @@ All files used by this tutorial are under `$T/example/aiegraph/unet_bk_sdm_tiny/
 | `build_unet.py` | build entry: ONNX → aiegraph → TVM C + AIE kernels → `main.elf` |
 | `unet_aie.py` | generates the `gemm_kacc_{ch}x{k}x{px}` kernels and host functions, rewrites `graph_driver.c` |
 | `fa_attn.py` | generates the flash-attention kernel |
-| `keep_layout_rt.py` | keeps the layout between layers, removing the layout transforms on the A78 |
+| (aiegraph `keep_layout_codegen`) | keeps the layout between layers, removing the layout transforms on the A78 (`emod.keep_layout()`) |
 | `partition_p4a.json` | which layers go on the AIE |
 | `a78_layer_cflags.txt` | compile options for the TVM C code on the A78 (NEON) |
 | `export_real_io.py` | exports one real UNet input and the x86 reference output |
