@@ -168,12 +168,28 @@ What each switch does:
 | `--arm-layer-cflags-file` | NEON compiler flags for the TVM C code on the A78 |
 | `--runtime-io --dump-out` | put the inputs in the `.aiehlc_io` section and dump the output to the console; needed for image generation |
 
+`partition_p4a.json` is in this directory (committed with the code); build.sh / smoke test / orange all use it.
+
+### 5.1 build_unet.py only has "declare groups + generate templates"
+
+All offloads are done by aiegraph; `build_unet.py` no longer rewrites any C code (no `patch_driver`, and no replacing
+`generate_driver`, `emod.offload` does not need `force=True`). It does only these things to aiegraph:
+
+| Step | aiegraph call | What it does |
+|---|---|---|
+| Match | `emod.match("conv"/"linear", partition=...)`, the attention matcher | maps each partition row to TVM calls, giving the groups (inputs, outputs, weights) |
+| Declare groups | `emod.offload_group(g, kcc, steps=[ag.step(...)])` | conv / linear are one call per group; flash-attention is a multi-call group (pack Q/K/V + run O, calls such as softmax are deleted by aiegraph). Placement, deletion and early-write checks are done on graph.json, results recorded in `layers/partition.json` |
+| Weights | `weights=g.w.as_bf16(layout=...)` | the weights sit in weights.bin directly in the bf16 layout the kernel wants, read in place |
+| Driver template | `emod.driver_template(**unet_aie.driver_template(att))` | FA kernel declarations, PROF timing macros, `graph_bf16_expand` timing; aiegraph puts them at fixed anchors (anchors must be unique; applying twice is an error) |
+| keep-layout | `emod.keep_layout(plan)` | AIE outputs are written directly in the next layer's layout |
+| Check + build | `emod.offload(..., check="group")`, `emod.build(target="a78")` | group-level x86 check (TVM C chain vs steps, cos≥0.999), one library, one `routing()` |
+
 About 26 minutes. The log should show:
 
 ```
 [build_unet] KINCORE layers=156 launches_planned=258 kernel=bf16_gemm_kacc; shapes=38
 [build_unet] ctrlpkt=aot pragmas=6
-[build_unet] graph_driver.c: 156 partition call sites -> unet_aie_conv (48) + unet_aie_linear (72) + unet_aie_attn (36)
+[build_unet] graph_driver.c: 156 partition call sites -> unet_aie_conv (48) + unet_aie_linear (72) + unet_aie_attn (36) (aiegraph group steps + driver template)
 [build_unet] AIO section ... bytes=253248 n_in=3 crc32=a5b911e2 dump_out=1
 [build_unet] built .../main.elf -> $WORK/build/main.elf (657,579,872 B; weights.bin 646,757,376 B)
 GATE_RC=0
