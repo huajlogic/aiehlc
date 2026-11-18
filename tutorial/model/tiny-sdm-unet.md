@@ -326,8 +326,8 @@ The two images have the same composition and colors. The whole-image PSNR is onl
 | To do this | Change |
 |---|---|
 | put a different set of layers on the AIE | `partition_p4a.json`, or regenerate it with `src/aiegraph/autopart.py` |
-| change how the gemm_kacc kernel is written or tiled | `KACC_KERNEL` (kernel template) and `kacc_geom()` (tiling) in `unet_aie.py` |
-| change flash-attention | `FA_KERNEL` and `FA_HOST` in `fa_attn.py` |
+| change how the gemm_kacc kernel is written or tiled | [`src/aiednn/gemm/gemm_kacc_kernel.cc`](../../src/aiednn/gemm/gemm_kacc_kernel.cc) (kernel template, `unet_aie.KACC_KERNEL`) and `kacc_geom()` in `unet_aie.py` (tiling) |
+| change flash-attention | [`src/aiednn/attention/fa_kernel.cc`](../../src/aiednn/attention/fa_kernel.cc) and [`fa_host.cc`](../../src/aiednn/attention/fa_host.cc) (`fa_attn.FA_KERNEL` / `FA_HOST`) |
 | benchmark a single kernel | `kacc_bench.sh --gemm` / `--bmm` |
 | see where the time goes | the `LAUNCH split` and `PROF` lines in the board log |
 
