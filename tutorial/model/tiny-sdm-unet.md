@@ -354,7 +354,7 @@ GATE_RC=0
 ```
 
 To look at what was generated:
-- the graph driver rewritten by aiegraph: `$WORK/build/ag_work/arm_build/graph_driver.c` (look for `aiednn_aie_conv(`);
+- the graph driver after aiegraph's rewrite: `$WORK/build/ag_work/arm_build/graph_driver.c` (search for `aiednn_aie_conv(`);
 - the placement of every layer: `$WORK/build/ag_work/layers/partition.json`;
 - all AIE kernels and host functions: `$WORK/build/aiek_src/`.
 
