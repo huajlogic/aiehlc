@@ -64,10 +64,10 @@ void dmapdialect::initialize()  {
     #include "dmapop.cc.inc"
         >();
     // if there are Attrs / Types: addAttributes<...>(); addTypes<...>();
-     addAttributes<
+    addAttributes<
     #define GET_ATTRDEF_LIST
     #include "dmapattr.cc.inc"
-    >();
+        >();
 
         // 3. Types
     addTypes<

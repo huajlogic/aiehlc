@@ -94,7 +94,7 @@ void DataPatternAnalysis(scf::ForallOp& forall, OpBuilder& builder,
         }
       }
     }
-     // decide for each IV whether it is absent
+    // decide whether each IV is absent
     std::vector<int> missingpos; 
     for (auto en : llvm::enumerate(ivs)) {
       unsigned pos = en.index();
@@ -220,7 +220,7 @@ void TilingCodePass::runOnOperation() {
             size0 = *szOpt;
             llvm::outs() << "static constant size = " << size0 << "\n";
           } else {
-            llvm::outs() << "Dynamic constant size = " << size0 << "\n";
+              llvm::outs() << "dynamic constant size = " << size0 << "\n";
           }
           //sub.getMixedSizes()[0].get<mlir::Attribute>().cast<IntegerAttr>().getInt();
           auto size1=0;
