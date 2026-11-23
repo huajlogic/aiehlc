@@ -113,11 +113,11 @@ void tilinglinalg::creatematmul(int m, int k, int n) {
       //builder.getArrayAttr({"cyclic", "cyclic", "cyclic"});
      ///*
     auto outer = builder.create<mlir::transform::TileUsingForallOp>(
-      builder.getUnknownLoc(),
-      /*target=*/target,
-      /*staticNumThreads=*/numThreads,        // takes the "num_threads" overload
-      /*spec      =*/mlir::transform::NumThreadsSpec(),    // None in almost every case
-      /*mapping   =*/mapping);            // can attach gpu.block etc. later
+        builder.getUnknownLoc(),
+        /*target=*/target,
+        /*staticNumThreads=*/numThreads,                  // take the "num_threads" overload
+        /*spec      =*/mlir::transform::NumThreadsSpec(), // None in almost every case
+        /*mapping   =*/mapping);                          // can later attach gpu.block etc.
 
     Value tiledOpH   = outer.getResult(0);      // = %gridTile
     // Value forallH = outer.getResult(1);      // = %forallGrid (if needed)
