@@ -931,7 +931,7 @@ def _kcyc_static(build, iss):
 
 def _meas_cyc(s):
     """one run's compute cycles of a site over all its launches (compute_cyc / perf_n * launches), nan without
-    the ovl tail -- the k_core_check.py:115-118 per-run value (never io_act - stalls)"""
+    the ovl tail -- the k_core_check.py:119-122 per-run value (never io_act - stalls)"""
     p = s.get("perf")
     if not p or not p.get("has_ovl") or p["perf_n"] <= 0:
         return float("nan")
