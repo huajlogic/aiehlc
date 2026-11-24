@@ -25,10 +25,10 @@ void testdialect::initialize()  {
     #include "testop.cc.inc"
         >();
     // if there are Attrs / Types: addAttributes<...>(); addTypes<...>();
-     addAttributes<
+    addAttributes<
     #define GET_ATTRDEF_LIST
     #include "testattr.cc.inc"
-    >();
+        >();
 
         // 3. Types
     addTypes<
@@ -116,10 +116,10 @@ public:
         SmallVector<OpFoldResult> lbs = {builder.getIndexAttr(0)};
         SmallVector<OpFoldResult> ubs = {builder.getIndexAttr(16)};
         SmallVector<OpFoldResult> steps = {builder.getIndexAttr(1)};
-  // ──────────────────────────────
-  // 2. Create the scf.forall
-  //    OpBuilder calls back a lambda that lets you put ops into the region
-  // ──────────────────────────────
+        // ──────────────────────────────
+        // 2. Create the scf.forall
+        //    OpBuilder calls back a lambda that lets you put ops into the region
+        // ──────────────────────────────
         auto scf = builder.create<mlir::scf::ForallOp>(
                     location,
                     lbs, ubs, steps,

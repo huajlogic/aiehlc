@@ -64,7 +64,7 @@ for d in ${KDEFS:-}; do sed -i "1i #define $d" "$W/kernel.cc"; done
 # then embeds one ELF per variant as _binary_kernel_<name>_start.
 if [ -f "$SRC/kernel_variants" ]; then
     while read -r name defs; do
-        [ -z "$name" ] && continue
+        case "$name" in ''|'#'*) continue ;; esac   # blank / comment (license header)
         { for d in $defs; do echo "#define $d"; done; cat "$W/kernel.cc"; } > "$W/kernel_$name.cc"
     done < "$SRC/kernel_variants"
     rm -f "$W/kernel.cc"

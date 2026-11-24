@@ -25,10 +25,10 @@ void RoutingHWDialect::initialize()  {
     #include "routinghwop.cc.inc"
         >();
     // if there are Attrs / Types: addAttributes<...>(); addTypes<...>();
-     addAttributes<
+    addAttributes<
     #define GET_ATTRDEF_LIST
     #include "routinghwattr.cc.inc"
-    >();
+        >();
 
         // 3. Types
     addTypes<
