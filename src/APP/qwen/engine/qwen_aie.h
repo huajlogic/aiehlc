@@ -15,7 +15,8 @@ extern "C" {
 
 #define QA_M 4
 #define QA_ROWS 4096
-#define QA_K 4096
+#define QA_K QW_SLICE_K
+#define QA_XHALF 8704 /* x is stored in halves of 32 K groups: tiles [32][4][QA_M][16], then scales [32][QA_M] fp32 */
 #define QA_XB (QA_M * QA_K + QA_M * (QA_K / 64) * 4)
 #define QA_XCOPIES 4      /* without put_x: QA_XCOPIES consecutive copies (the 4 x 4 mesh's plan) */
 #define QA_XMAX_COPIES 16 /* with put_x: xbuf's capacity (the library's QG_XMAX_COPIES) */

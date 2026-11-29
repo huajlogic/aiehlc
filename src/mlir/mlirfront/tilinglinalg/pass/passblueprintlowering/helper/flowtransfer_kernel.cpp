@@ -23,6 +23,28 @@ using namespace dfschedule;
 // emitCoreTileConfigs — core-tile loop scaffold + per-tile params/BD dispatch
 // (orig 1546-2210) + coreTiles.empty() early handling is left to the caller.
 // ---------------------------------------------------------------------------
+// The kernel's input window count (passblueprinttoschedulekernel.cpp numbers its windows inputs first, by func
+// arg): 1 + the largest func arg of an input flow -- a flow whose shim side sends -- still in the module. Flows
+// already lowered are erased; the caller combines this with the inputs it has seen.
+int kernelInputCount(dfscheblueprint::FlowTransferOp op) {
+    int n = 0;
+    auto module = op->getParentOfType<ModuleOp>();
+    if (!module)
+        return 0;
+    module.walk([&](dfscheblueprint::FlowTransferOp f) {
+        auto from = lookupFlowConfig(f.getOperation(), f.getFrom()), to = lookupFlowConfig(f.getOperation(), f.getTo());
+        if (!from || !to)
+            return;
+        auto fromType = from.getType();
+        if (!fromType || *fromType != "shim")
+            return; // shim receives: an output
+        const int arg = traceFlowConfigToFuncArgIndex(from);
+        if (arg >= 0)
+            n = std::max(n, arg + 1);
+    });
+    return n;
+}
+
 LogicalResult emitCoreTileConfigs(FlowLoweringCtx &c, const CoreTileEmitDeps &d) {
     ConversionPatternRewriter &rewriter = c.rewriter;
     Location loc = c.loc;
@@ -283,16 +305,17 @@ LogicalResult emitCoreTileParams(FlowLoweringCtx &c, CoreTileCtx &t, const CoreT
     // Compute lock IDs from dirIdx to match the kernel's window ordering.
     // The kernel allocates locks sequentially per sorted window:
     //   input0 → lock 0/1, input1 → lock 2/3, output0 → lock 4/5, ...
-    // (kernel adds LOCK_BASE=48 offset internally).
-    // For outputs, offset by numInputs * 2 (we use (*d.nextInputIdx) as
-    // an estimate of numInputs since inputs are processed first).
+    // (kernel adds LOCK_BASE=48 offset internally). For outputs, offset by the kernel's input count.
     if (c.isInput) {
         t.acquireLockId = c.dirIdx * 2;
         t.releaseLockId = c.dirIdx * 2 + 1;
     } else {
-        // Output locks start after all input locks.
-        // (*d.nextInputIdx) tracks the highest input dirIdx+1 seen so far.
-        int outputLockBase = (*d.nextInputIdx) * 2;
+        // Output locks start after ALL input locks -- the kernel's numbering (inputs first by func arg, then
+        // outputs; passblueprinttoschedulekernel.cpp). (*d.nextInputIdx) only counts the inputs lowered so far:
+        // when an output flow comes first (a column-gathered output is flow 0) it was 0, the output took locks /
+        // BDs 0/1 on the host side while the kernel used 4/5, and the dataflow plan, trusting the host, put a copy
+        // stream on the kernel's 4/5 -- every core hung. Count the inputs still waiting in the module too.
+        int outputLockBase = std::max(*d.nextInputIdx, kernelInputCount(c.op)) * 2;
         t.acquireLockId = outputLockBase + c.dirIdx * 2;
         t.releaseLockId = outputLockBase + c.dirIdx * 2 + 1;
     }
@@ -768,7 +791,11 @@ void emitCoreBufferAlloc(FlowLoweringCtx &c, CoreTileCtx &t, const CoreTileEmitD
                     slots = std::max(slots, ps.slots);
             const int64_t have = (int64_t)bufCount * ((kernelBufElements * t.elementSizeBytes + 31) / 32 * 32);
             const int64_t need = slots > 0 ? (int64_t)(slots - 1) * ((block + 31) / 32 * 32) + block : 0;
-            if (block > 0 && have < need) {
+            if (block > 0 && slots > 2 && have < need) {
+                // more slots than ping + pong (a multicast's slack, {.depth = 3..4}): ONE buffer holding the run
+                kernelBufElements = (need + t.elementSizeBytes - 1) / t.elementSizeBytes;
+                bufCount = 1;
+            } else if (block > 0 && have < need) {
                 kernelBufElements = std::max<int64_t>(kernelBufElements, block / t.elementSizeBytes);
                 bufCount = slots == 1 ? 1 : bufCount;
             } else if (block > 0 && slots == 1 && kernelBufElements * t.elementSizeBytes >= block) {
@@ -856,6 +883,18 @@ void reserveOffloadedCoreBds(FlowLoweringCtx &c, CoreTileCtx &t, const CoreTileE
     constexpr int kKernelBdsPerWindow = 2;
     t.offloadPingBdId = -1;
     t.offloadPongBdId = -1;
+    // The kernel's ids: window k (inputs first, by func arg) self-programs BDs 2k / 2k + 1 -- the same numbering as
+    // its locks, so the even lock id is the ping BD. Claim exactly those (the next free ids differed whenever the
+    // output flow was lowered before the inputs), and only fall back to the pool if one is taken.
+    const int kernelPing = std::min(t.acquireLockId, t.releaseLockId);
+    if (kernelPing >= 0 && d.resourceMgr->reserveTileBd(t.row, t.col, kernelPing, c.flowIndex) &&
+        d.resourceMgr->reserveTileBd(t.row, t.col, kernelPing + 1, c.flowIndex)) {
+        t.offloadPingBdId = kernelPing;
+        t.offloadPongBdId = kernelPing + 1;
+        llvm::errs() << "[KernelConfigOffload] reserve core BD id=" << kernelPing << "," << kernelPing + 1 << " tile=("
+                     << t.col << "," << t.row << ") flowIdx=" << c.flowIndex << " (self-programmed by kernel.cc)\n";
+        return;
+    }
     for (int i = 0; i < kKernelBdsPerWindow; ++i) {
         auto bd = d.resourceMgr->allocateTileBd(t.row, t.col, /*ownerId=*/c.flowIndex);
         if (bd) {

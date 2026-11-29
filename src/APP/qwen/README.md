@@ -9,14 +9,18 @@ the AIE array as int4 x int8 GEMVs. Everything else runs on one A78 core: embedd
 DeltaNet recurrence, attention, MTP speculative decoding and sampling. The whole thing is a C engine linked
 with an aiehlc library.
 
-Measured on a farm VEK385_2 (farm board palmyra-14, 2026-11-26/27, 1 GHz AIE, weights int4 group 64):
+Measured on a farm VEK385_2 (farm board palmyra-14, 2026-11-28, 1 GHz AIE, weights int4 group 64), prompts
+en / zh / poem, the tokens identical in every configuration:
+
+| configuration | decode tok/s | one 4096 x 4096 launch |
+|---|---|---|
+| 4 x 4 mesh, 4 shim columns, default PDI | 8.9 / 8.7 / 7.7 | 0.338 ms, 26.4 GB/s of weights |
+| **4 x 8 mesh, 8 shim columns by DRAM channel (DDR zones), 4 KB-interleave PDI** | **10.4 / 10.2 / 9.0** | **0.281 ms, 31.7 GB/s** |
 
 | | |
 |---|---|
-| decode | **6.9–8.0 tok/s**, depending on the prompt (two MTP drafts per verify pass, six worker A78 cores) |
-| end to end on the board | ~6–7 tok/s (prefill 1.0–1.35 s for a 20–27 token prompt) |
-| one 4096 x 4096 AIE launch | 0.355 ms (persistent kernel), ~25 GB/s of weights |
-| per decode step (~230 ms) | AIE ~85 % (verify 477 launches + the drafts), CPU ~15 % on 7 cores |
+| end to end on the board | ~9 tok/s (prefill 0.75–1.04 s for a 20–27 token prompt); the chat page's test question 12 tok/s |
+| per decode step (~180 ms) | AIE ~80 % (verify 477 launches + the drafts), CPU ~20 % on 7 cores |
 | AIE GEMM, weights streamed / activations resident, Qwen shapes | 85–87 % of the int8 peak (goal 1, GEMMOP chapter 12) |
 
 The plan, the budget and the log are in [`doc/plan/qwen_palmyra.md`](../../../doc/plan/qwen_palmyra.md).
@@ -53,6 +57,13 @@ AIEHLC_DEFINES="-DQG_PERSISTENT=1" source script/aiehlc.sh --aie-version 5 \
 mkdir -p $LIB && cp aout/worklocal/build/libqwen_gemv_lib.a aout/worklocal/aiehlc_plan.h \
         thirdparty/alib/lib/libxaienginea78.a $LIB/
 
+#    The 8-column build (4 x 8 cores; every mesh column reads through a shim column of its own DRAM channel,
+#    the weights page-interleaved by channel -- needs a PDI with 4 KB DDR interleave, skill planddrzones):
+#    AIEHLC_PALMYRA_COLS=36 AIEHLC_PLAN_SHIM_COLS="1,2,3,4,5,0,14,16" \
+#    AIEHLC_PLAN_DDR_ZONES="4096:0,1,0,3,3,1,2,2" \
+#    AIEHLC_DEFINES="-DQG_PERSISTENT=1 -DQG_MR=4 -DQG_MC=8 -DQG_PCOL=0 -DQG_PCOL_END=16" source script/aiehlc.sh ...
+#    and boot that PDI for every board command: export BOOT_IMAGE=<pdi>
+
 # 2. weights -> blob (host; the model and the blob stay out of the repo). Every launch is put in the order
 #    the plan's shim BDs read, by the generated aiehlc_plan_arrange -- rebuild the blob when the plan changes
 python3 src/APP/qwen/tools/qwen_draftvocab.py $MODEL lm_order.npy corpus_en.txt corpus_zh.txt
@@ -87,5 +98,12 @@ first), linked with `--obj $LIB/libqwen_gemv_lib.a -L $LIB -l xaienginea78`, and
   run at ~0.5 GB/s. Forgetting the flush gives stale x (MTP acceptance drops to 0 %).
 - **A polynomial `expf` or an fp16 DeltaNet state was slower** than libm / fp32 on the A78. The NEON
   `exp4` / `silu_vec` / `dot` helpers are what gained.
+- **A blob built for a plan with DDR zones can only be read by the AIE.** Its launches are page-interleaved,
+  so the CPU fallback (`matmul_rows`) refuses it instead of reading garbage; build a blob without zones for
+  an x86 / CPU-only run.
+- **The kernel's cheaper epilogue (`QG_EPI2`) is not bit-identical**: one of three test prompts produced other
+  tokens. It stays off.
+- **A launch in the app was 0.03–0.05 ms slower than the self-test** until the runtime stopped rewriting
+  whole shim BDs and re-starting every tile channel per launch (skill **planlaunchmmio**).
 - MTP decoding emits exactly the plain greedy sequence (the drafts are verified), so the text does not depend
   on acceptance.

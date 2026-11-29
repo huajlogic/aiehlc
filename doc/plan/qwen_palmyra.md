@@ -142,3 +142,31 @@ qwen_ref.py: torch reference      AIE (persistent kernel): small-M GEMM -- int4 
   With the CPU at 15 %, decode is the DDR read: 4.2 GB per verify pass at ~26 GB/s. Next levers: per-column
   DRAM-channel placement of the weight reads (the PDI team's 30 -> 37 GB/s), fewer launches per pass (the
   ~13 % fixed part of a launch), and anything that reads fewer bytes per token.
+* 2026-11-28: the launch itself. All numbers palmyra-14, en / zh / poem, tokens and MTP acceptance identical
+  to the baseline in every row.
+  - **Per-launch register writes** (skill planlaunchmmio). The app's launch was 0.381 ms where the self-test
+    measured 0.352: every launch rewrote the 16 weight shim BDs in full (the address moves), re-started 40
+    tile channels and set 16 go locks over the config bus, ~190 accesses of ~372 ns. Now: go locks and tile
+    channel starts for the next 8 launches in one write (a core / a tile task only waits for data), a moved
+    shim BD gets its low address word alone, and input shims are not polled once the outputs are in.
+    4 x 4, default PDI: 0.381 -> 0.338 ms, **8.91 / 8.70 / 7.66 tok/s** (was 8.04 / 7.85 / 6.91). The plan
+    examples gained too (gemm_plan 85.7 -> 87.0 % of peak) or are unchanged; all GOLDEN PASS.
+  - **8 shim columns by DRAM channel** (the DDR team's plan, `AIEHLC_PLAN_DDR_ZONES` / `AIEHLC_PLAN_SHIM_COLS`,
+    skill planddrzones; PDI `palmyra_2mc_8533_ilv4k_vr2`). With the 2 x 8 mesh the data path alone ran at
+    0.27 ms but the 16 cores became the limit (0.343 ms; app 8.45 / 8.25 / 7.27, slower than 4 x 4). A
+    **4 x 8 mesh (32 cores)** removes that: 0.272-0.297 ms in the self-test, the app **9.84 / 9.61 / 8.47**.
+  - **One copy of x** (the compiler: mesh columns whose part of a stream holds the same bytes share one DDR
+    region -- `sharedShimColumn`): x preparation 0.31 -> 0.11 s per run, **10.03 / 9.80 / 8.64**.
+  - Input-shim polls dropped: 0.294 -> 0.281 ms per launch (31.7 GB/s), **10.39 / 10.17 / 8.96 tok/s**.
+    The chat page (palmyra-23, same configuration): 12.0 tok/s on its test question.
+  - Measured and dropped: `QG_EPI2` (the scales as 64-lane vectors: 10 % less compute, GOLDEN PASS, but the zh
+    prompt's tokens differ -- the fp32 rounding order changes); two other epilogue forms (wrong results);
+    2 x 8 and 4 x 4 on the zoned layout (core-bound / no better than the default PDI). On the default PDI the
+    4 x 4 launch is data-bound: 0.334 ms with compute, 0.325 without.
+  - Board facts: on the 4 KB-interleave PDI a buffer at `0x9_4000_0000` is read at half speed (12 GB/s) at
+    any page offset; the blob's region from `0x8_0000_0000` behaves like low DDR. The blob for a zoned plan is
+    16 KB aligned per launch.
+  - Where the time is now (en, 7.1 s): AIE launches 5.8 s (82 %), y scatter + x 0.45 s, DeltaNet 0.39 s, the
+    rest (attention, MTP head, sampling) 0.45 s. A full-vocabulary lm_head is 61 of a verify pass's 477
+    launches. Next: more shim columns (the DDR team's 24-column figure, 42 GB/s, needs several shim columns per
+    mesh column), merged launches (fill / drain of the pipeline per launch).

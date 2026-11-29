@@ -1269,7 +1269,10 @@ void checkBlockOpts(const TracePort &p, const PortFit &f, const std::vector<Even
             int rows = 1, cols = 1;
             for (auto &e : events)
                 rows = std::max(rows, e.p0 + 1), cols = std::max(cols, e.p1 + 1);
-            if (cols > rows)
+            // AIEHLC_BCAST_AXIS=row|col overrides: on a 4 x 32 mesh a per-column operand is read from DDR 32
+            // times (the Open-Jev prefill's x: 15.6 MB a launch, more than the weights), a per-row one 4 times
+            const char *ax = std::getenv("AIEHLC_BCAST_AXIS");
+            if (ax ? std::string(ax) == "col" : cols > rows)
                 ox.axis = 2;
         }
         if (!ox.axis)
@@ -1289,8 +1292,12 @@ void checkBlockOpts(const TracePort &p, const PortFit &f, const std::vector<Even
             "complete); this port's blocks are " +
             vecStr(f.shape) + " of " + vecStr(p.shape) +
             " -- the DMA would not apply the option. Load whole rows, or drop it (e.g. pre-tile on the host)");
-    if (o.depth < 0 || o.depth > 2)
-        err("{.depth = " + std::to_string(o.depth) + "}: a core buffer is single (1) or ping-pong (2)");
+    // a generated window is single or ping-pong; a dataflow-plan copy stream (.share / .stage) holds `depth` slots
+    // in a chain (deriveCopySlots), so up to 4 -- more slack for the cores a multicast feeds in lockstep
+    const bool planned = o.share != 0 || o.stage != 0;
+    if (o.depth < 0 || o.depth > (planned ? 4 : 2))
+        err("{.depth = " + std::to_string(o.depth) + "}: a core buffer is single (1) or ping-pong (2)" +
+            (planned ? std::string(", a dataflow-plan stream up to 4") : std::string()));
     if (p.output && o.depth == 1)
         err("{.depth = 1} on aie::store_buffer: an output window is always ping-pong on the core (the next block "
             "is written while the last one drains); drop the option or use {.depth = 2}");

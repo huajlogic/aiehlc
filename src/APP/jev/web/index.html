@@ -1,0 +1,91 @@
+<!doctype html>
+<!-- Copyright (C) 2026 Advanced Micro Devices, Inc. All Rights Reserved.
+     SPDX-License-Identifier: Apache-2.0 -->
+<html><head><meta charset="utf-8"><title>Open-Jev 9B decisions</title>
+<style>
+body{font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:1100px;margin:1.5em auto;padding:0 1em;color:#222}
+h1{margin:.2em 0;border-bottom:2px solid #c00}.sub{color:#666;margin-bottom:1em}
+textarea{width:100%;box-sizing:border-box;font-family:inherit;font-size:.95em;padding:6px}
+.q{border:1px solid #ddd;border-radius:6px;padding:8px;margin:8px 0;background:#fcfcfc}
+.q input[type=text]{width:100%;box-sizing:border-box;margin:3px 0;padding:4px}
+button{padding:6px 14px;margin:4px 4px 4px 0;cursor:pointer}#run{background:#c00;color:#fff;border:0;border-radius:4px;font-size:1.05em}
+.ans{border:1px solid #ccd;border-radius:6px;padding:8px 10px;margin:8px 0}
+.bar{height:18px;background:#e33;border-radius:3px;display:inline-block;vertical-align:middle}
+.row{margin:3px 0}.lab{display:inline-block;width:260px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;vertical-align:middle}
+.perf{background:#f3f6fa;border:1px solid #d5dde8;padding:8px;border-radius:6px;margin:10px 0;font-size:.95em}
+.err{color:#b00}small{color:#777}
+</style></head><body>
+<h1>Open-Jev 9B: typed decisions, no text generation</h1>
+<div class="sub">Give a state and typed questions; the model returns calibrated probabilities. Each candidate answer is scored as
+its own sequence. <span id="info"></span></div>
+<div>Presets: <button data-p="support">Customer support</button><button data-p="review">Code review</button>
+<button data-p="mod">Content moderation</button></div>
+<h3>State</h3><textarea id="state" rows="7"></textarea>
+<h3>Questions</h3><div id="qs"></div>
+<button id="addc">+ choice</button><button id="addn">+ yes/no (noul)</button><button id="adds">+ score</button>
+<div><button id="run">Decide</button> <small>max 4096 tokens per candidate sequence</small></div>
+<div id="perf" class="perf" style="display:none"></div><div id="out"></div>
+<script>
+const PRESETS = {
+ support: {state: "A customer writes: I was charged twice for order 4471 yesterday. The app works fine and nobody else has access to my account. Please fix this today.",
+  qs: [{type: "choice", instructions: "Which team should handle this?", options: ["billing", "security", "technical support"]},
+       {type: "noul", instructions: "Does the message describe a duplicate charge?"},
+       {type: "score", instructions: "How urgent is this, using only the evidence given?", options: ["Routine", "Urgent: service disruption", "Critical: account compromise"]}]},
+ review: {state: "Pull request: replaces the manual memcpy loop in packet_copy() with memmove(), adds a bounds check on len, and deletes the unit test test_packet_copy_overlap because it was flaky.",
+  qs: [{type: "noul", instructions: "Does this change remove test coverage?"},
+       {type: "choice", instructions: "What is the main risk of merging as is?", options: ["a regression goes undetected", "a performance drop", "no notable risk"]}]},
+ mod: {state: "Forum post: 'Selling my old graphics card, barely used, 200 dollars, message me. Also, anyone who disagrees with my last post is an idiot.'",
+  qs: [{type: "choice", instructions: "Which policy applies first?", options: ["marketplace listing", "harassment", "spam", "no violation"]},
+       {type: "noul", instructions: "Does the post contain a personal insult?"}]},
+};
+const qs = document.getElementById("qs");
+function addQ(q) {
+  const d = document.createElement("div"); d.className = "q"; d.dataset.type = q.type;
+  const opt = q.type === "noul" ? "" : `<input type="text" class="opts" placeholder="options, separated by ;" value="${(q.options || []).join("; ")}">`;
+  d.innerHTML = `<b>${q.type}</b> <button class="del">remove</button><input type="text" class="ins" placeholder="question" value="${q.instructions || ""}">${opt}`;
+  d.querySelector(".del").onclick = () => d.remove(); qs.appendChild(d);
+}
+function preset(name) { const p = PRESETS[name]; document.getElementById("state").value = p.state; qs.innerHTML = ""; p.qs.forEach(addQ); }
+document.querySelectorAll("[data-p]").forEach(b => b.onclick = () => preset(b.dataset.p));
+document.getElementById("addc").onclick = () => addQ({type: "choice", options: ["", ""]});
+document.getElementById("addn").onclick = () => addQ({type: "noul"});
+document.getElementById("adds").onclick = () => addQ({type: "score", options: ["low", "medium", "high"]});
+function request() {
+  const questions = {};
+  [...qs.children].forEach((d, i) => {
+    const t = d.dataset.type, ins = d.querySelector(".ins").value.trim();
+    const q = {type: t, instructions: ins};
+    if (t !== "noul") {
+      const o = d.querySelector(".opts").value.split(";").map(s => s.trim()).filter(Boolean);
+      if (t === "choice") { q.criteria = {}; o.forEach(x => q.criteria[x] = x); } else q.criteria = o;
+    }
+    questions["q" + (i + 1)] = q;
+  });
+  return {state: document.getElementById("state").value, questions};
+}
+function bars(probs) {
+  const m = Math.max(...Object.values(probs));
+  return Object.entries(probs).map(([k, v]) => `<div class="row"><span class="lab">${k}</span><span class="bar" style="width:${Math.round(v * 400)}px;opacity:${v === m ? 1 : .45}"></span> ${(v * 100).toFixed(1)} %</div>`).join("");
+}
+document.getElementById("run").onclick = async () => {
+  const out = document.getElementById("out"), perf = document.getElementById("perf");
+  out.innerHTML = "<i>scoring...</i>";
+  const t0 = performance.now();
+  const r = await fetch("/api/decide", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(request())});
+  const j = await r.json(); const ms = performance.now() - t0;
+  if (j.error) { out.innerHTML = `<div class="err">${j.error}</div>`; return; }
+  const p = j.perf;
+  perf.style.display = "block";
+  perf.innerHTML = `<b>${p.backend.toUpperCase()}</b>: ${p.input_tokens} input tokens over ${j.metadata.candidate_sequences} candidate sequences in ${(p.seconds * 1000).toFixed(0)} ms = <b>${p.tokens_per_second.toFixed(0)} tokens/s</b> <small>(round trip ${ms.toFixed(0)} ms)</small>`;
+  const defs = request().questions;
+  out.innerHTML = Object.entries(j.answers).map(([id, a]) => {
+    const head = `<b>${defs[id].instructions}</b> <small>(${a.type})</small>`;
+    if (a.type === "noul") return `<div class="ans">${head}${bars({yes: a.noul, no: 1 - a.noul})}</div>`;
+    const probs = a.probabilities || {};
+    const pick = a.choice !== undefined ? `answer: <b>${a.choice}</b>` : (a.score !== undefined ? `score: <b>${(+a.score).toFixed(3)}</b>` : "");
+    return `<div class="ans">${head} ${pick}${bars(probs)}</div>`;
+  }).join("");
+};
+fetch("/api/info").then(r => r.json()).then(i => document.getElementById("info").innerHTML = `<small>${i.device} · torch ${i.torch} · backend ${i.backend}</small>`);
+preset("support");
+</script></body></html>

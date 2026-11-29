@@ -28,7 +28,11 @@ void __Runtime_wait_io_cycles(unsigned long long *cycles, unsigned int *calls);
 void aiehlc_plan_arrange(int arg, const void *src, void *dst);
 #endif
 
+#ifdef QG_K /* (aiehlc --define / AIEHLC_DEFINES: the kernel's K) */
+#define QGH_K QG_K
+#else
 #define QGH_K 4096
+#endif
 #define QGH_M 4
 #define QGH_ROWS 4096
 #define QGH_CB 8704
@@ -58,7 +62,7 @@ static void qgh_ref(const uint8_t *w, int8_t *xb, float *y) {
             for (int n = 0; n < 16; n++) {
                 float acc = 0;
                 for (int g = 0; g < QGH_K / 64; g++) {
-                    const uint8_t *ch = w + ((size_t)rb * 4 + g / 16) * QGH_CB, *wt = ch + (g % 16) * 512;
+                    const uint8_t *ch = w + ((size_t)rb * (QGH_K / 1024) + g / 16) * QGH_CB, *wt = ch + (g % 16) * 512;
                     int32_t d = 0;
                     for (int k = 0; k < 64; k++) {
                         const int e = (k % 16) * 16 + n, b = wt[(k / 16) * 128 + e / 2];
@@ -71,9 +75,18 @@ static void qgh_ref(const uint8_t *w, int8_t *xb, float *y) {
             }
 }
 
+#ifndef QGH_LAUNCHES /* launches of the self-test (the first is the cold one) */
+#define QGH_LAUNCHES 8
+#endif
 static int qg_selftest(void (*run)(int8_t *, int8_t *, int8_t *)) {
     uint8_t *w = (uint8_t *)malloc(QGH_WBYTES), *wl = (uint8_t *)malloc(QGH_WBYTES);
-    uint8_t *wd = (uint8_t *)__Runtime_alloc_uncached(QGH_WBYTES); /* the plan's stream order */
+    /* the plan's stream order; 16 KB aligned, so a plan with DDR zones (AIEHLC_PLAN_DDR_ZONES) finds each
+     * column's pages on its DRAM channel */
+#ifdef QGH_W_ADDR /* the weights at a given DDR address (e.g. in DDR_LOW1, where the engine's blob sits) */
+    uint8_t *wd = (uint8_t *)(uintptr_t)(QGH_W_ADDR);
+#else
+    uint8_t *wd = (uint8_t *)(((uintptr_t)__Runtime_alloc_uncached(QGH_WBYTES + 16384) + 16383) & ~(uintptr_t)16383);
+#endif
     int8_t *x = (int8_t *)malloc(QGH_XB),
            *xd = (int8_t *)__Runtime_alloc_uncached(16 * QGH_XB); /* x: a copy per broadcast stream (<= 16) */
     int8_t *y = (int8_t *)__Runtime_alloc_uncached((size_t)QGH_ROWS * QGH_M * 4);
@@ -96,8 +109,20 @@ static int qg_selftest(void (*run)(int8_t *, int8_t *, int8_t *)) {
     }
     qgh_ref(wl, x, ref);
     aiehlc_plan_arrange(0, w, wd);
+#ifdef QGH_ALT_W /* a second copy of the weights: launches alternate the address, as the engine's do (every launch     \
+                  * of a matrix reads the next 8.9 MB), to see what a changing weight address costs per launch */
+#ifdef QGH_W_ADDR
+    uint8_t *wd2 = wd + ((QGH_WBYTES + 16383) & ~(size_t)16383);
+#else
+    uint8_t *wd2 = (uint8_t *)(((uintptr_t)__Runtime_alloc_uncached(QGH_WBYTES + 16384) + 16383) & ~(uintptr_t)16383);
+#endif
+    aiehlc_plan_arrange(0, w, wd2);
+#endif
+#ifdef QGH_W_ADDR
+    Xil_DCacheFlushRange((INTPTR)wd, 2 * (QGH_WBYTES + 16384));
+#endif
     aiehlc_plan_arrange(1, x, xd);
-    const int launches = 8;
+    const int launches = QGH_LAUNCHES;
     unsigned long long ph0[4] = {0, 0, 0, 0}, ph1[4] = {0, 0, 0, 0}, wio0 = 0, wio1 = 0;
     unsigned int phc[4], wioc;
     double first = 0, best = 1e9, sum = 0;
@@ -105,7 +130,11 @@ static int qg_selftest(void (*run)(int8_t *, int8_t *, int8_t *)) {
         memset(y, 0, (size_t)QGH_ROWS * QGH_M * 4);
         XTime t0, t1;
         XTime_GetTime(&t0);
+#ifdef QGH_ALT_W
+        run((int8_t *)(it & 1 ? wd2 : wd), xd, y);
+#else
         run((int8_t *)wd, xd, y);
+#endif
         XTime_GetTime(&t1);
         const double ms = (double)(t1 - t0) * 1000.0 / COUNTS_PER_SECOND;
         printf("[qwen_gemv] launch %d: %.3f ms\n", it, ms);

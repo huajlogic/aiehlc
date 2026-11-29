@@ -1010,6 +1010,16 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
     // the dataflow plan's device facts (and the flow-transfer helpers' DMA limits) for this generation
     dfplan::selectPlanTarget(resourceGen == RT_RES_GEN5 ? "aie2ps" : "aie2");
     dfplan::planPartitionStartCol() = partStartCol >= 0 ? partStartCol : 0;
+    // a partition past the array's last column used to go on into routing and crash (SIGSEGV) there
+    const int arrayCols = dfplan::planTarget().arrayCols;
+    if (partEndCol >= arrayCols || (partStartCol >= 0 && partEndCol >= 0 && partEndCol < partStartCol)) {
+        llvm::errs() << "[TilingLinalg] ERROR: device.partition columns [" << partStartCol << "," << partEndCol
+                     << "] do not fit the " << arrayCols << "-column array (columns 0.." << arrayCols - 1
+                     << "; the end column is inclusive). A mesh as wide as the array has no column left for the "
+                        "control-packet plane: drop #pragma control_plan_op_control_packet and end the partition at "
+                     << arrayCols - 1 << ".\n";
+        return false;
+    }
 
     ControlShimPlacement ctrlPlacement;
     int dataStartCol = relStartCol;

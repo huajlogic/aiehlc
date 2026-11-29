@@ -83,6 +83,7 @@ typedef struct {
     int mtp_pos_off; /* the MTP layer's position: the hidden's position + mtp_pos_off */
     int mtp_vocab;   /* the draft picks among token ids < mtp_vocab only (0: all): fewer lm_head rows per draft */
     int mtp_fill;    /* after an accepted draft, also enter the skipped (token, hidden) pair in the MTP's KV cache */
+    int no_lm;       /* skip lm_head in qw_forward_ex (decision models read only m->hid; saves its weight pass) */
     qw_matmul_fn matmul;
     void *matmul_ctx;
     /* optional worker cores: par(fn, ctx) runs fn(ctx, p, n) for p = 0 .. n - 1 in parallel and returns when all

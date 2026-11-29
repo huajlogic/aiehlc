@@ -2094,8 +2094,42 @@ struct LoadKernelGroupInnerPattern : public OpConversionPattern<dfschedule::Load
         } else if (numTiles <= 32) {
             padTo = 32;
             funcName = "__Runtime_load_kernel_group_32t";
+        } else if (state.controlKernelOps && numTiles <= 160) {
+            // More than 32 tiles over the control-packet plane: the same accumulated list, loaded by
+            // __Runtime_load_kernel_group_accum_ctrl (needs a free column for the plane: a 4 x 16 / 4 x 32 mesh).
+            for (Value t : tiles)
+                rewriter.create<emitc::CallOpaqueOp>(loc, TypeRange{}, "__Runtime_kg_accum_add", nullptr, nullptr,
+                                                     ValueRange{t});
+            auto i32 = rewriter.getI32Type();
+            auto fabVal = rewriter.create<emitc::ConstantOp>(
+                loc, emitc::PointerType::get(emitc::OpaqueType::get(rewriter.getContext(), "__Runtime_CtrlRowFabric")),
+                emitc::OpaqueAttr::get(rewriter.getContext(), "&" + state.controlKernelFabric));
+            auto bdLo = rewriter.create<emitc::ConstantOp>(loc, i32, rewriter.getI32IntegerAttr(RT_RES_CTRL_BD_LO));
+            SmallVector<Value> args{state.devInstRef, fabVal.getResult(), bdLo.getResult()};
+            args.push_back(rewriter.create<emitc::ConstantOp>(loc, i32, rewriter.getI32IntegerAttr(state.controlMm2sCh))
+                               .getResult());
+            auto loadCall = rewriter.create<emitc::CallOpaqueOp>(
+                loc, kernelGroupType, "__Runtime_load_kernel_group_accum_ctrl", nullptr, nullptr, ValueRange(args));
+            llvm::errs() << "  ✓ Created __Runtime_load_kernel_group_accum_ctrl call (" << numTiles << " tiles)\n";
+            rewriter.replaceOp(op, loadCall.getResult(0));
+            return success();
+        } else if (!state.controlKernelOps && numTiles <= 160) {
+            // More than 32 tiles (a mesh over the whole array, 4 x 36 = 144): add each tile to the runtime's list,
+            // then load it (__Runtime_load_kernel_group_accum = __Runtime_load_kernel_group_nt, MAX_KERNEL_TILES 160).
+            // The control-packet variants stop at 32; a whole-array mesh has no column left for that plane anyway.
+            for (Value t : tiles)
+                rewriter.create<emitc::CallOpaqueOp>(loc, TypeRange{}, "__Runtime_kg_accum_add", nullptr, nullptr,
+                                                     ValueRange{t});
+            auto loadCall =
+                rewriter.create<emitc::CallOpaqueOp>(loc, kernelGroupType, "__Runtime_load_kernel_group_accum", nullptr,
+                                                     nullptr, ValueRange{state.devInstRef});
+            llvm::errs() << "  ✓ Created __Runtime_load_kernel_group_accum call (" << numTiles << " tiles)\n";
+            rewriter.replaceOp(op, loadCall.getResult(0));
+            return success();
         } else {
-            llvm::errs() << "  ERROR: too many tiles (" << numTiles << ") for load_kernel_group\n";
+            llvm::errs() << "  ERROR: too many tiles (" << numTiles << ") for load_kernel_group"
+                         << (state.controlKernelOps ? " with the control-packet plane (at most 32)" : " (at most 160)")
+                         << "\n";
             return failure();
         }
 

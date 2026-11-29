@@ -890,6 +890,12 @@ std::optional<int> ResourceMgr::allocateTileBd(int row, int col, int ownerId) {
     return tile(row, col).allocateBd(ownerId);
 }
 
+bool ResourceMgr::reserveTileBd(int row, int col, int bdId, int ownerId) {
+    if (row < 0 || row >= rows() || col < 0 || col >= cols())
+        return false;
+    return tile(row, col).reserveBd(bdId, ownerId);
+}
+
 // ──────────────────────────────────────────────────────────────
 // KERNELCONFIGOFFLOAD per-tile plan (host path -> kernel path)
 // ──────────────────────────────────────────────────────────────

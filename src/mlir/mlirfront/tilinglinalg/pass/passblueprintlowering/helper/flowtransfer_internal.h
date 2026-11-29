@@ -166,6 +166,7 @@ struct MultipleInputOffsetParams {
 // ---------------------------------------------------------------------------
 int traceToFuncArgIndex(Value v);
 int traceFlowConfigToFuncArgIndex(dfscheblueprint::FlowConfigOp flowConfig);
+int kernelInputCount(dfscheblueprint::FlowTransferOp op);
 
 // lookupSymbolOp is a template so its definition must live in the header.
 template <typename OpTy> OpTy lookupSymbolOp(Operation *rootOp, SymbolRefAttr target) {

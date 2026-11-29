@@ -106,6 +106,22 @@ AieRC rt_seq_shim_bd_addr_fields(XAie_DevInst *dev, XAie_LocType tile, uint64_t 
     return XAIE_OK;
 }
 
+/* Move a written shim BD to another DDR address. The low address word is a register of its own: when the
+ * upper bits stay (blocks of one tensor), that is one write; else the driver's update (it rewrites the shared
+ * high-address register by read-modify-write). */
+AieRC rt_seq_shim_bd_addr_update(XAie_DevInst *dev, XAie_LocType tile, uint8_t bd, uint64_t addr, uint64_t old) {
+    uint8_t tt = dev->DevOps->GetTTypefromLoc(dev, tile);
+    if (tt >= XAIEGBL_TILE_TYPE_MAX || !dev->DevProp.DevMod[tt].DmaMod)
+        return XAIE_INVALID_TILE;
+    const XAie_DmaMod *m = dev->DevProp.DevMod[tt].DmaMod;
+    const XAie_ShimDmaBuffer *b = &m->BdProp->Buffer->ShimDmaBuff;
+    if ((addr >> 32U) != (old >> 32U))
+        return XAie_DmaUpdateBdAddr(dev, tile, addr, bd);
+    const u64 reg =
+        (u64)(m->BaseAddr + bd * m->IdxOffset) + XAie_GetTileAddr(dev, tile.Row, tile.Col) + b->AddrLow.Idx * 4U;
+    return XAie_Write32(dev, reg, XAie_SetField(addr >> b->AddrLow.Lsb, b->AddrLow.Lsb, b->AddrLow.Mask));
+}
+
 StrmSwPortType rt_seq_acr_port(acr_port p) {
     switch (p) {
     case ACR_WEST:

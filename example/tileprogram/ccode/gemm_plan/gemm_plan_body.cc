@@ -45,6 +45,9 @@
 #ifndef GP_PART_START
 #define GP_PART_START 2 /* the partition's first column: the control-packet column, the mesh right of it */
 #endif
+#ifndef GP_PART_END
+#define GP_PART_END (GP_PART_START + GP_HW_COLS) /* last column (inclusive): one control column + the mesh */
+#endif
 #include "simplegemm_peak.h"
 
 // Element bytes (int8 1, bf16 2). Ports and chunks are in BYTES: a chunk is KA_TM rows x KA_KC bytes for
@@ -302,8 +305,8 @@ static void gemm_ka_run(int8_t *A, int8_t *B, int8_t *C) {
     __Runtime_ctrl_pmap_enable(0);
     aieSetDevice(0);
     aieArray device;
-    // the control-packet column + the mesh's columns
-    aieMesh mesh = device.partition({GP_PART_START, GP_PART_START + GP_HW_COLS, 0, 6}, GP_HW_ROWS, GP_HW_COLS);
+    // the control-packet column + the mesh's columns (GP_PART_END: a mesh without a control column)
+    aieMesh mesh = device.partition({GP_PART_START, GP_PART_END, 0, 6}, GP_HW_ROWS, GP_HW_COLS);
     gemm_ka<<<mesh>>>(A, B, C);
 }
 

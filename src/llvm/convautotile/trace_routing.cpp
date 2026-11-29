@@ -190,9 +190,19 @@ std::vector<PortSpace> routingSpaces(const RoutingPlan &plan, const RoutingHints
         // Halo plans read the activation through the DMA im2col path.
         s.im2col = (!rp.output && plan.halo) ? 1 : 0;
         if (rp.output) {
-            // Gather: every core writes its own block, merged left to right.
-            s.layout = "Row";
-            s.merge_order = "LeftToRight";
+            // Gather: every core writes its own block, merged left to right -- one packet chain per mesh row into one
+            // shim. In out-of-order mode every core of a chain needs its own shim BD (16 per shim, less the inputs'),
+            // so a row of more than kMaxRowChain cores does not fit: a wider mesh (the 4 x 36 whole array) gathers
+            // per mesh COLUMN (plan.rows cores into their own column's shim, packet ids reused per column). The
+            // column gather splits the tensor's dim 0 across the mesh columns and dim 1 across a column's cores, so it
+            // fits an output whose dim 0 follows the mesh column and dim 1 the mesh row (token-major Y[token][feature]
+            // with tokens over the columns); any other output keeps the row gather.
+            constexpr int kMaxRowChain = 6;
+            const bool fits = rp.dims.size() == 2 && rp.dims[0].mesh_axis == 1 && rp.dims[1].mesh_axis == 0;
+            const char *force = std::getenv("AIEHLC_OUT_GATHER"); // debug: "col" / "row" overrides the width rule
+            const bool byColumn = fits && (force ? std::string(force) == "col" : plan.cols > kMaxRowChain);
+            s.layout = byColumn ? "Col" : "Row";
+            s.merge_order = byColumn ? "RightToLeft" : "LeftToRight";
             for (size_t d = 0; d < rp.dims.size(); d++) {
                 if (rp.dims[d].mesh_axis == 0 && s.group1_dim < 0)
                     s.group1_dim = (int)d + 1;

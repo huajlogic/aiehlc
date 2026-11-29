@@ -62,7 +62,7 @@ static void prep_groups(const float *x, int K, int n, int s, int8_t *xbuf, int c
             }
 #endif
             for (int c = 0; c < copies; c++) {
-                int8_t *half = xbuf + (size_t)c * QA_XB + (g / 32) * (QA_XB / 2), *xt = half + (g % 32) * 4 * QA_M * 16;
+                int8_t *half = xbuf + (size_t)c * QA_XB + (g / 32) * QA_XHALF, *xt = half + (g % 32) * 4 * QA_M * 16;
                 ((float *)(half + 32 * 4 * QA_M * 16))[(g % 32) * QA_M + m] = sc;
                 for (int t = 0; t < 4; t++) /* tile t holds K 16 t .. 16 t + 15 of the group */
 #ifdef __aarch64__
@@ -122,7 +122,7 @@ void qw_matmul_aie(void *ctx, const qw_mat *w, const float *x, int n, float *y) 
         return;
     }
     const int R = w->rows, S = w->cols / QA_K, L = w->prow / QA_ROWS, nrb = w->prow / 16;
-    const size_t slice_bytes = (size_t)nrb * (QA_K / 1024) * QW_CHUNK_BYTES, launch_bytes = slice_bytes / L;
+    const size_t slice_bytes = (size_t)nrb * QW_SLICE_CH * QW_CHUNK_BYTES, launch_bytes = slice_bytes / L;
     for (int t0 = 0; t0 < n; t0 += QA_M) {
         const int nt = n - t0 < QA_M ? n - t0 : QA_M;
         for (int s = 0; s < S; s++) {

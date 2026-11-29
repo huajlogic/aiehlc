@@ -42,7 +42,8 @@ QW_MAGIC = 0x35335751  # 'QW35'
 QW_VERSION = 7  # 7: launches in the natural-kernel plan order (aiehlc_plan_arrange)
 QW_F32, QW_Q4G64, QW_Q4R64, QW_I32 = 1, 2, 3, 4
 ALIGN = 64
-SLICE_K = 4096   # one AIE launch: 4096 rows x SLICE_K
+Q4_ALIGN = 16384  # Q4G64 data (the segments are placed 16 KB aligned in DDR too)
+SLICE_K = 4096   # one AIE launch: 4096 rows x SLICE_K; set to the model's hidden size in main()
 SEG = 0x7000_0000  # a segment: one DDR region on the board (a loader ELF's chunk); no tensor crosses one
 PAD_ROWS = 4096
 GRID = torch.tensor([0.80, 0.85, 0.90, 0.95, 1.00, 1.05])
@@ -76,7 +77,8 @@ def pack_nibbles(q):
     return u[..., 0::2] | (u[..., 1::2] << 4)
 
 
-LAUNCH_CHUNKS, CHUNK_BYTES = 1024, 8704  # one AIE launch: 256 row blocks x 4 k chunks
+CHUNK_BYTES = 8704
+LAUNCH_CHUNKS = 1024  # one AIE launch: 256 row blocks x SLICE_K / 1024 k chunks (set in main())
 ARRANGE = None  # aiehlc_plan_arrange of the qwen_gemv build (plan_arranger)
 LAUNCH_ORDER = None  # [natural chunk (row block x 4 + k chunk)] -> its position in an arranged launch
 
@@ -100,14 +102,21 @@ def plan_arranger(header):
         sbuf, dbuf = ctypes.create_string_buffer(bytes(src), n), ctypes.create_string_buffer(n)
         fn(0, sbuf, dbuf)
         return dbuf.raw
-    probe = np.repeat(np.arange(LAUNCH_CHUNKS, dtype=np.int32), CHUNK_BYTES // 4).tobytes()
-    ids = np.frombuffer(arrange(probe), dtype=np.int32).reshape(LAUNCH_CHUNKS, CHUNK_BYTES // 4)
-    if not (ids == ids[:, :1]).all() or sorted(ids[:, 0].tolist()) != list(range(LAUNCH_CHUNKS)):
-        sys.exit(f"{header}: aiehlc_plan_arrange(0) is not a permutation of {LAUNCH_CHUNKS} chunks of "
-                 f"{CHUNK_BYTES} B -- not the qwen_gemv plan")
+    # the arranged launch must hold every 32-bit word of the launch exactly once
+    words = n // 4
+    out = np.frombuffer(arrange(np.arange(words, dtype=np.int32).tobytes()), dtype=np.int32)
+    if not np.array_equal(np.sort(out), np.arange(words, dtype=np.int32)):
+        sys.exit(f"{header}: aiehlc_plan_arrange(0) is not a rearrangement of a launch ({LAUNCH_CHUNKS} chunks of "
+                 f"{CHUNK_BYTES} B) -- not this model's qwen_gemv plan")
+    # where each natural chunk went, for the CPU's Q4G64 reader -- when the chunks stay whole (a plan with DDR
+    # zones interleaves the columns page by page: the table is then -1 and only the AIE can read the matrix)
     global LAUNCH_ORDER
-    LAUNCH_ORDER = np.zeros(LAUNCH_CHUNKS, dtype=np.int32)
-    LAUNCH_ORDER[ids[:, 0]] = np.arange(LAUNCH_CHUNKS, dtype=np.int32)
+    ids = out.reshape(LAUNCH_CHUNKS, CHUNK_BYTES // 4)
+    first = ids[:, 0]
+    whole = (first % (CHUNK_BYTES // 4) == 0).all() and (ids == first[:, None] + np.arange(CHUNK_BYTES // 4)).all()
+    LAUNCH_ORDER = np.full(LAUNCH_CHUNKS, -1, dtype=np.int32)
+    if whole:
+        LAUNCH_ORDER[first // (CHUNK_BYTES // 4)] = np.arange(LAUNCH_CHUNKS, dtype=np.int32)
     return arrange
 
 
@@ -195,10 +204,14 @@ def main():
     ap.add_argument("--lm-order", help="token ids by frequency (qwen_draftvocab.py): lm_head rows in that order, "
                                        "lm_perm maps a row back to its token id")
     a = ap.parse_args()
-    global ARRANGE
-    ARRANGE = plan_arranger(a.plan_header)
     cfg = json.load(open(os.path.join(a.model_dir, "config.json")))
     tc = cfg.get("text_config", cfg)
+    global ARRANGE, SLICE_K, LAUNCH_CHUNKS
+    SLICE_K = tc["hidden_size"]  # the engine / kernel are built for it (QW_SLICE_K, QG_K)
+    if SLICE_K % 2048 or SLICE_K > 4096:
+        sys.exit(f"hidden size {SLICE_K}: the qwen_gemv kernel takes K slices of 2048 or 4096")
+    LAUNCH_CHUNKS = 256 * (SLICE_K // 1024)
+    ARRANGE = plan_arranger(a.plan_header)
     src = Src(a.model_dir)
     P = find_prefix(src)
     torch.set_num_threads(min(32, os.cpu_count()))
@@ -289,12 +302,14 @@ def main():
     off = (table_off + ent_size * len(tensors) + ALIGN - 1) // ALIGN * ALIGN
     ents = []
     for name, t, r, c, b, prow in tensors:
+        if t == QW_Q4G64:  # launches start 16 KB aligned: a plan with DDR zones reads a column's pages by address
+            off = (off + Q4_ALIGN - 1) // Q4_ALIGN * Q4_ALIGN
         if off % SEG + len(b) > SEG:  # starts the next segment
             off = (off // SEG + 1) * SEG
         ents.append(struct.pack(ent_fmt, name.encode(), t, r, c, prow, off, len(b)))
         off = (off + len(b) + ALIGN - 1) // ALIGN * ALIGN
     with open(a.out, "wb") as f:
-        f.write(struct.pack(hdr_fmt, QW_MAGIC, QW_VERSION, len(ints), len(flts), *ints16, *flts4, len(tensors), 0,
+        f.write(struct.pack(hdr_fmt, QW_MAGIC, QW_VERSION, len(ints), len(flts), *ints16, *flts4, len(tensors), SLICE_K,
                             table_off))
         f.seek(table_off)
         f.write(b"".join(ents))

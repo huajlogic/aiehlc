@@ -637,6 +637,7 @@ public:
 
   // Tile-level BD resource management
   std::optional<int> allocateTileBd(int row, int col, int ownerId = -1);
+  bool reserveTileBd(int row, int col, int bdId, int ownerId = -1);
   bool releaseTileBd(int row, int col, int bdId, int ownerId = -1);
   int freeTileBdCount(int row, int col) const;
 

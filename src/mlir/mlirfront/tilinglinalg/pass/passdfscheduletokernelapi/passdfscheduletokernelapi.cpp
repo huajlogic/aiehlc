@@ -686,6 +686,38 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
                 block +=
                     "  int _col = (int)(_cid >> 16) - " + std::to_string(partStartCol) + "; // partition start col\n";
                 block += "  int _row = (int)(_cid & 0x1F);\n";
+                // Many tiles with one BD length: a table and ONE armed block. One arm per tile is ~300 B of
+                // program memory each, and a 4 x 16 mesh's 64 arms took the kernel to 20.6 KB -- past the 16 KB a
+                // core has (aiehlc_ctrlpkt: encode failed). Small meshes keep the arms (byte-identical builds).
+                bool uniformLen = true;
+                for (const auto *o : outTiles)
+                    uniformLen = uniformLen && o->bdLenBytes == outTiles[0]->bdLenBytes;
+                if (outTiles.size() > 8 && uniformLen) {
+                    auto table = [&](const char *name, auto get) {
+                        std::string t = std::string("  static const unsigned char ") + name + "[" +
+                                        std::to_string(outTiles.size()) + "] = {";
+                        for (size_t i = 0; i < outTiles.size(); ++i)
+                            t += (i ? ", " : "") + std::to_string(get(*outTiles[i]));
+                        return t + "};\n";
+                    };
+                    block += table("_kco_col", [](const CoreOffloadEntry &e) { return e.col; });
+                    block += table("_kco_row", [](const CoreOffloadEntry &e) { return e.row; });
+                    block += table("_kco_en", [](const CoreOffloadEntry &e) { return e.enablePacket ? 1 : 0; });
+                    block += table("_kco_pkt", [](const CoreOffloadEntry &e) { return e.packetId; });
+                    block +=
+                        table("_kco_ooo", [](const CoreOffloadEntry &e) { return e.oooBdId < 0 ? 255 : e.oooBdId; });
+                    block += "  int _i = -1;\n";
+                    block += "  for (int _t = 0; _t < " + std::to_string(outTiles.size()) +
+                             "; _t++)\n    if (_kco_col[_t] == _col && _kco_row[_t] == _row)\n      _i = _t;\n";
+                    block += "  if (_i >= 0) {\n";
+                    block += emitWindowBdAndLocks(w,
+                                                  "(int)_kco_en[_i], (int)_kco_pkt[_i], 0, "
+                                                  "(_kco_ooo[_i] == 255 ? -1 : (int)_kco_ooo[_i])",
+                                                  "  ", outTiles[0]->bdLenBytes);
+                    block += "  }\n}";
+                    rewriter.create<emitc::VerbatimOp>(loc, block);
+                    continue;
+                }
                 for (size_t i = 0; i < outTiles.size(); ++i) {
                     const CoreOffloadEntry &e = *outTiles[i];
                     std::string pkt = std::string(e.enablePacket ? "1" : "0") + ", " + std::to_string(e.packetId) +

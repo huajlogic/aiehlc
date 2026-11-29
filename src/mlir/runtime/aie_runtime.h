@@ -351,6 +351,10 @@ void __Runtime_set_kernel_elf(unsigned char *elf_start);
 struct_kernel_group __Runtime_load_kernel_group(XAie_DevInst *dev, XAie_LocType *tiles, int32_t num_tiles,
                                                 unsigned char **elf_buffers);
 struct_kernel_group __Runtime_load_kernel_group_nt(XAie_DevInst *dev, XAie_LocType *tiles, int n);
+/* A kernel group of more than 32 tiles (the generated host code's positional _4t .. _32t stop at 32): the host adds
+ * each tile, then loads the accumulated list (= __Runtime_load_kernel_group_nt). Up to MAX_KERNEL_TILES (160). */
+void __Runtime_kg_accum_add(XAie_LocType tile);
+struct_kernel_group __Runtime_load_kernel_group_accum(XAie_DevInst *dev);
 struct_kernel_group __Runtime_load_kernel_group_4t(XAie_DevInst *dev, XAie_LocType t0, XAie_LocType t1, XAie_LocType t2,
                                                    XAie_LocType t3, int n);
 struct_kernel_group __Runtime_load_kernel_group_8t(XAie_DevInst *dev, XAie_LocType t0, XAie_LocType t1, XAie_LocType t2,
@@ -389,6 +393,8 @@ struct_kernel_group __Runtime_load_kernel_group_32t_ctrl(
     XAie_LocType t22, XAie_LocType t23, XAie_LocType t24, XAie_LocType t25, XAie_LocType t26, XAie_LocType t27,
     XAie_LocType t28, XAie_LocType t29, XAie_LocType t30, XAie_LocType t31, int n, int32_t bd_id, int32_t mm2s_ch);
 
+struct_kernel_group __Runtime_load_kernel_group_accum_ctrl(XAie_DevInst *dev, __Runtime_CtrlRowFabric *fab,
+                                                           int32_t bd_id, int32_t mm2s_ch);
 struct_event __Runtime_launch_kernel_group(XAie_DevInst *dev, struct_kernel_group kg);
 struct_event __Runtime_launch_kernel_group_ctrl(XAie_DevInst *dev, __Runtime_CtrlRowFabric *fab,
                                                 struct_kernel_group kg, int32_t bd_id, int32_t mm2s_ch);
@@ -424,6 +430,8 @@ void __Runtime_core_run(XAie_DevInst *dev, XAie_LocType *tiles, uint32_t num_til
 void __Runtime_wait_event(XAie_DevInst *dev, struct_event ev);
 /* dataflow plan (dmaphop.plan): skip identical BD / ooo-channel rewrites; persistent kernel (go lock >= 0) */
 void __Runtime_plan_setup(int bd_once, int persistent_go_lock);
+/* launches a persistent plan prepares at once (go locks, tile channel starts); 1 = each launch on its own */
+void __Runtime_plan_ahead(int launches);
 int __Runtime_plan_first(void);
 void __Runtime_tile_bd_config(XAie_DevInst *dev, XAie_LocType t, int bd, int addr, int len, int nd, int s0, int w0,
                               int s1, int w1, int s2, int w2, int iter_step, int iter_wrap, int acq, int acqv, int rel,

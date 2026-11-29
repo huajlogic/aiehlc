@@ -134,6 +134,12 @@ int qw_open_seg(qw_model *m, const void *const *segs, int nseg, int max_ctx, int
         snprintf(err, errn, "not a qwen blob v%d (magic %08x version %u)", QW_VERSION, h->magic, h->version);
         return -1;
     }
+    if ((int)(h->slice_k ? h->slice_k : 4096) != QW_SLICE_K) {
+        snprintf(err, errn,
+                 "the blob's K slices are %u wide, this build's are %d (QW_SLICE_K = the model's hidden size)",
+                 h->slice_k ? h->slice_k : 4096, QW_SLICE_K);
+        return -1;
+    }
     m->nseg = nseg, m->seg_bytes = (size_t)h->ints[QWC_SEG_MB] << 20;
     for (int i = 0; i < nseg; i++)
         m->seg[i] = (const uint8_t *)segs[i];
@@ -154,8 +160,9 @@ int qw_open_seg(qw_model *m, const void *const *segs, int nseg, int max_ctx, int
         qw_mat pm;
         m->lm_perm = find(blob, size, "lm_perm", &pm) ? NULL : (const int32_t *)pm.data;
         qw_mat om;
-        if (find(blob, size, "q4g64.order", &om) || om.rows != 1024) {
-            snprintf(err, errn, "the blob has no q4g64.order (1024 entries): rebuild it with qwen_convert.py");
+        if (find(blob, size, "q4g64.order", &om) || om.rows != QW_LAUNCH_CHUNKS) {
+            snprintf(err, errn, "the blob has no q4g64.order (%d entries): rebuild it with qwen_convert.py",
+                     QW_LAUNCH_CHUNKS);
             return -1;
         }
         g_q4_order = (const int32_t *)om.data;
@@ -264,18 +271,26 @@ void qw_reset(qw_model *m) {
 }
 
 /* ---- CPU W4A8 matmul ---- */
+#ifdef QW_W8A8C /* the prefill study: activations int8 per QW_XC (a K chunk), not per 64 */
+#ifndef QW_XC
+#define QW_XC 1024
+#endif
+#define QW_AG QW_XC
+#else
+#define QW_AG QW_G
+#endif
 static void quant_act(const float *x, int K, int8_t *q, float *s) {
-    for (int g = 0; g < K / QW_G; g++) {
+    for (int g = 0; g < K / QW_AG; g++) {
         float a = 0;
-        for (int k = 0; k < QW_G; k++) {
-            float v = fabsf(x[g * QW_G + k]);
+        for (int k = 0; k < QW_AG; k++) {
+            float v = fabsf(x[g * QW_AG + k]);
             a = v > a ? v : a;
         }
         float sc = a / 127.0f, inv = a > 0 ? 127.0f / a : 0;
         s[g] = sc;
-        for (int k = 0; k < QW_G; k++) {
-            float v = x[g * QW_G + k] * inv;
-            q[g * QW_G + k] = (int8_t)(v >= 0 ? (int)(v + 0.5f) : -(int)(-v + 0.5f));
+        for (int k = 0; k < QW_AG; k++) {
+            float v = x[g * QW_AG + k] * inv;
+            q[g * QW_AG + k] = (int8_t)(v >= 0 ? (int)(v + 0.5f) : -(int)(-v + 0.5f));
         }
     }
 }
@@ -285,9 +300,29 @@ static void quant_act(const float *x, int K, int8_t *q, float *s) {
 static const uint8_t *q4_chunk(const qw_mat *w, int rb, int g) {
     const int gs = QW_SLICE_K / QW_G, L = w->prow / 4096, s = g / gs, kc = (g % gs) / QW_CHUNK_G;
     const int l = rb / 256, rbl = rb % 256;
-    return w->data + (((size_t)s * L + l) * 1024 + g_q4_order[rbl * 4 + kc]) * QW_CHUNK_BYTES;
+    if (g_q4_order[0] < 0) { /* a blob arranged with DDR zones: its chunks are not contiguous */
+        fprintf(stderr, "qwen: this blob's Q4G64 launches are page-interleaved (DDR zones): only the AIE reads them\n");
+        abort();
+    }
+    return w->data + (((size_t)s * L + l) * QW_LAUNCH_CHUNKS + g_q4_order[rbl * QW_SLICE_CH + kc]) * QW_CHUNK_BYTES;
 }
 
+#ifdef QW_EPI_BF16
+static float qw_bf16_rne(float f) { /* round to bf16, nearest even */
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
+    memcpy(&f, &u, 4);
+    return f;
+}
+static int32_t qw_div4_rne(int32_t d) { /* d / 4 rounded to nearest even (the AIE's srs with conv_even) */
+    int32_t q = d >> 2;
+    const int32_t r = d & 3;
+    if (r > 2 || (r == 2 && (q & 1)))
+        q++;
+    return q;
+}
+#endif
 static void matmul_rows(const qw_mat *w, const int8_t *xq, const float *xs, int n, float *y, int rb0, int rb1) {
     const int K = w->cols, G = K / QW_G, R = w->rows;
     for (int rb = rb0; rb < rb1; rb++) {
@@ -312,8 +347,16 @@ static void matmul_rows(const qw_mat *w, const int8_t *xq, const float *xs, int 
                     for (int r = 0; r < 16; r++)
                         d[r] += wt[k][r] * xi[k];
                 const float sx = xs[(size_t)i * G + g];
+#ifdef QW_EPI_BF16 /* the prefill kernel's epilogue (src/APP/jev/aie/jev_prefill_kernel.cc JP_EPI_BF16): the dot       \
+                    * rounded to /4 then to bf16, the scale w_s x bf16(x_s) to bf16, the product accumulated in fp32   \
+                    */
+                for (int r = 0; r < 16; r++)
+                    acc[i * 16 + r] +=
+                        qw_bf16_rne((float)qw_div4_rne(d[r]) * 4.0f) * qw_bf16_rne(ws[r] * qw_bf16_rne(sx));
+#else
                 for (int r = 0; r < 16; r++)
                     acc[i * 16 + r] += (float)d[r] * (ws[r] * sx);
+#endif
             }
         }
         const int nr = R - rb * 16 < 16 ? R - rb * 16 : 16; /* the last real block may be part padding */
@@ -321,6 +364,74 @@ static void matmul_rows(const qw_mat *w, const int8_t *xq, const float *xs, int 
             memcpy(y + (size_t)i * R + rb * 16, acc + i * 16, (size_t)nr * sizeof(float));
     }
 }
+
+#ifdef QW_W8A8C
+/* The prefill study: per K chunk of QW_XC, a row's int4 groups re-quantized to int8 with ONE scale (the chunk's
+ * largest group scale x 8 / 127), x int8 per chunk, the dot in int32 over the chunk, one fp32 scale per chunk --
+ * what an AIE core would do with mmul<8,8,8,int8,int8> after converting each arriving weight chunk once. */
+static void matmul_rows_w8(const qw_mat *w, const int8_t *xq, const float *xs, int n, float *y, int rb0, int rb1) {
+    const int K = w->cols, R = w->rows, GC = QW_XC / QW_G;
+    for (int rb = rb0; rb < rb1; rb++) {
+        float acc[16 * 64];
+        memset(acc, 0, sizeof(float) * 16 * (size_t)n);
+        for (int c = 0; c < K / QW_XC; c++) {
+            float ws[64][16], smax[16] = {0};
+            static __thread int8_t w8[QW_XC][16];
+            for (int gg = 0; gg < GC; gg++) {
+                const int g = c * GC + gg;
+                const uint8_t *ch = q4_chunk(w, rb, g);
+                const uint8_t *sp = ch + QW_CHUNK_G * QW_GROUP_TILES + (g % QW_CHUNK_G) * QW_GROUP_SCALES;
+                for (int r = 0; r < 16; r++) {
+                    ws[gg][r] = qw_bf16((uint16_t)(sp[2 * r] | sp[2 * r + 1] << 8));
+                    smax[r] = fabsf(ws[gg][r]) > smax[r] ? fabsf(ws[gg][r]) : smax[r];
+                }
+            }
+#ifdef QW_W8_POW2 /* the AIE kernel's form (jev_prefill_kernel.cc JP_W8): row scale 2^ceil(log2 max), factor 16:       \
+                   * w8 = rne(q4 x rne(s x 2^(11-p)) / 128), effective weight w8 x 2^(p-4) */
+            for (int r = 0; r < 16; r++) {
+                int e;
+                const float fr = frexpf(smax[r], &e); /* smax = fr 2^e, fr in [0.5, 1) */
+                smax[r] =
+                    ldexpf(1.0f, fr == 0.5f ? e - 1 : e) * 127.0f / 128.0f; /* P x 127/128: the code below x 8/127 */
+            }
+#endif
+            for (int gg = 0; gg < GC; gg++) {
+                const int g = c * GC + gg;
+                const uint8_t *ch = q4_chunk(w, rb, g), *blk = ch + (g % QW_CHUNK_G) * QW_GROUP_TILES;
+                for (int t = 0; t < 4; t++)
+                    for (int e = 0; e < 256; e++) {
+                        int b = blk[t * 128 + e / 2], v = (e & 1) ? (b >> 4) : (b & 15);
+                        const int r = e % 16;
+#ifdef QW_W8_POW2
+                        const float P = smax[r] * 128.0f / 127.0f, Fq = rintf(ws[gg][r] / P * 2048.0f);
+                        const int pr = (v >= 8 ? v - 16 : v) * (int)Fq, q0 = pr >> 7, rm = pr & 127;
+                        const int q = q0 + (rm > 64 || (rm == 64 && (q0 & 1)));
+#else
+                        const float f =
+                            (float)(v >= 8 ? v - 16 : v) * (smax[r] > 0 ? ws[gg][r] / smax[r] : 0) * 127.0f / 8.0f;
+                        const int q = (int)lrintf(f);
+#endif
+                        w8[gg * 64 + t * 16 + e / 16][r] = (int8_t)(q > 127 ? 127 : q < -127 ? -127 : q);
+                    }
+            }
+            for (int i = 0; i < n; i++) {
+                const int8_t *xi = xq + (size_t)i * K + c * QW_XC;
+                int32_t d[16] = {0};
+                for (int k = 0; k < QW_XC; k++)
+                    for (int r = 0; r < 16; r++)
+                        d[r] += w8[k][r] * xi[k];
+                const float sx = xs[(size_t)i * (K / QW_XC) + c];
+                for (int r = 0; r < 16; r++)
+                    acc[i * 16 + r] += (float)d[r] * (smax[r] * 8.0f / 127.0f * sx);
+            }
+        }
+        const int nr = R - rb * 16 < 16 ? R - rb * 16 : 16;
+        for (int i = 0; i < n; i++)
+            memcpy(y + (size_t)i * R + rb * 16, acc + i * 16, (size_t)nr * sizeof(float));
+    }
+}
+#define matmul_rows matmul_rows_w8
+#endif
 
 /* rows r0 .. r1 - 1 of y = W x for a small f32 matrix */
 static void f32_rows(const qw_mat *w, const float *x, int n, float *y, int r0, int r1) {
@@ -381,7 +492,7 @@ void qw_matmul_cpu(void *ctx, const qw_mat *w, const float *x, int n, float *y) 
     int8_t *xq = (int8_t *)malloc((size_t)n * K);
     float *xs = (float *)malloc(sizeof(float) * (size_t)n * G);
     for (int i = 0; i < n; i++)
-        quant_act(x + (size_t)i * K, K, xq + (size_t)i * K, xs + (size_t)i * G);
+        quant_act(x + (size_t)i * K, K, xq + (size_t)i * K, xs + (size_t)i * (K / QW_AG));
     const int nrb = (w->rows + 15) / 16; /* padding blocks past the real rows are skipped */
     for (int i0 = 0; i0 < n; i0 += 64) { /* acc holds 64 tokens */
         const int ni = n - i0 < 64 ? n - i0 : 64;
@@ -389,7 +500,8 @@ void qw_matmul_cpu(void *ctx, const qw_mat *w, const float *x, int n, float *y) 
 #pragma omp parallel for schedule(static)
 #endif
         for (int rb = 0; rb < nrb; rb++)
-            matmul_rows(w, xq + (size_t)i0 * K, xs + (size_t)i0 * G, ni, y + (size_t)i0 * w->rows, rb, rb + 1);
+            matmul_rows(w, xq + (size_t)i0 * K, xs + (size_t)i0 * (K / QW_AG), ni, y + (size_t)i0 * w->rows, rb,
+                        rb + 1);
     }
     free(xq), free(xs);
 }
@@ -811,7 +923,7 @@ int qw_forward_ex(qw_model *m, const int *tok, int n, int pos, int nlog, int ckp
     memcpy(m->hid_pre, m->x, sizeof(float) * (size_t)n * Hd);
     for (int t = 0; t < n; t++)
         rmsnorm(m->hid + (size_t)t * Hd, m->x + (size_t)t * Hd, (const float *)m->final_norm.data, Hd, m->eps, 1);
-    {
+    if (!m->no_lm) {
         PROF_T0(m);
         m->matmul(m->matmul_ctx, &m->lm_head, m->hid + (size_t)(n - nlog) * Hd, nlog, m->logits);
         PROF_ADD(m, QW_P_LM);

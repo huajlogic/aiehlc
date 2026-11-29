@@ -155,6 +155,107 @@ Pool poolOver(const std::map<Tile, std::set<int>> &used, const std::vector<Tile>
 
 std::string tileStr(const Tile &t) { return "(" + std::to_string(t.col) + ", " + std::to_string(t.row) + ")"; }
 
+// The core windows the allocator gave each replaced arg: [address, address + size), sorted.
+std::vector<std::pair<int64_t, int64_t>> argWindows(int arg) {
+    std::vector<std::pair<int64_t, int64_t>> w;
+    try {
+        for (const CoreMemSlot &m : ResourceMgr::instance()->coreMemAllocator().getAllocations())
+            if (m.ownerId == arg)
+                w.push_back({(int64_t)m.address, (int64_t)(m.address + m.size)});
+    } catch (...) {
+    }
+    std::sort(w.begin(), w.end());
+    return w;
+}
+
+// Each stream's chunk slots in core memory: `slots` chunks `stride` apart from copySlotBase[si], in memory the plan
+// owns (the replaced windows), never overlapping another stream's. One arg's windows need not be contiguous: the
+// allocator places a pong below the buffer area once the area is full, so with two depth-2 streams x's [lo, hi)
+// enclosed w's windows and x's second slot WAS w's first (jev_prefill: the core read x where it expected w).
+// First every stream in a contiguous run of its own windows (the placement earlier plans got, byte-identical);
+// if one has none, every stream first-fit in all the windows.
+bool placeCopySlots(const DataflowPlan &p, PlanResources &r, std::string &why) {
+    const size_t n = p.streams.size();
+    std::vector<int64_t> need(n);
+    for (size_t si = 0; si < n; si++) {
+        const PlanStream &s = p.streams[si];
+        // the allocator aligns each window (32 B): slots step by the aligned chunk
+        r.copySlotStride[si] = (s.chunkBytes() + 31) / 32 * 32;
+        need[si] = (int64_t)(s.slots - 1) * r.copySlotStride[si] + s.chunkBytes();
+        if (s.parts > 1 && r.copySlotStride[si] != s.chunkBytes()) {
+            why = "arg " + std::to_string(s.arg) + ": parts need a 32-byte multiple chunk (" +
+                  std::to_string(s.chunkBytes()) + " B)";
+            return false;
+        }
+    }
+    auto adjacent = [](int64_t end, int64_t next) { return next == end || next == (end + 31) / 32 * 32; };
+    bool ownOk = true;
+    for (size_t si = 0; si < n && ownOk; si++) {
+        const auto own = argWindows(p.streams[si].arg);
+        bool found = false;
+        for (size_t i = 0; i < own.size() && !found; i++) { /* a contiguous run of this arg's own windows */
+            int64_t end = own[i].second;
+            for (size_t j = i + 1; j < own.size() && adjacent(end, own[j].first); j++)
+                end = own[j].second;
+            if (end - own[i].first >= need[si])
+                r.copySlotBase[si] = own[i].first, found = true;
+        }
+        ownOk = found;
+    }
+    if (ownOk)
+        return true;
+    // Fallback: first fit over every stream's windows (merged where adjacent). A 2-slot stream needs only two
+    // chunk-sized places -- its slots are base + k * stride with any stride, the BD's third dim has wrap 0 -- so it
+    // can span windows the allocator scattered (below and inside the buffer area); 3+ slots or parts need one run.
+    std::vector<std::pair<int64_t, int64_t>> fr; // free [lo, hi)
+    for (const PlanStream &o : p.streams)
+        for (const auto &w : argWindows(o.arg))
+            fr.push_back(w);
+    std::sort(fr.begin(), fr.end());
+    fr.erase(std::unique(fr.begin(), fr.end()), fr.end());
+    std::vector<std::pair<int64_t, int64_t>> merged;
+    for (const auto &w : fr)
+        if (!merged.empty() && adjacent(merged.back().second, w.first))
+            merged.back().second = std::max(merged.back().second, w.second);
+        else
+            merged.push_back(w);
+    const int64_t poolLo = merged.empty() ? 0 : merged.front().first;
+    auto take = [&](int64_t len) -> int64_t { // lowest free place of len bytes (32-byte aligned), or -1
+        for (auto &f : merged) {
+            const int64_t at = (f.first + 31) / 32 * 32;
+            if (at + len <= f.second) {
+                f.first = at + len;
+                return at;
+            }
+        }
+        return -1;
+    };
+    for (size_t si = 0; si < n; si++) {
+        const PlanStream &s = p.streams[si];
+        if (s.slots == 2 && s.parts == 1) {
+            const int64_t a0 = take(s.chunkBytes()), a1 = a0 < 0 ? -1 : take(s.chunkBytes());
+            if (a1 >= 0) {
+                r.copySlotBase[si] = std::min(a0, a1), r.copySlotStride[si] = std::abs(a1 - a0);
+                continue;
+            }
+        } else if (const int64_t at = take(need[si]); at >= 0) {
+            r.copySlotBase[si] = at;
+            continue;
+        }
+        why = "arg " + std::to_string(p.streams[si].arg) + ": the replaced windows (" + std::to_string(fr.size()) +
+              " of them from 0x" + llvm::utohexstr(poolLo) +
+              ") cannot hold every stream's copy (this one: " + std::to_string(s.slots) + " slots of " +
+              std::to_string(s.chunkBytes()) + " B" + (s.parts > 1 ? ", parts: one run" : "") + ")";
+        return false;
+    }
+    llvm::errs() << "[DataflowPlan] copy slots: the args' windows interleave -- slots placed first-fit in all of them";
+    for (size_t si = 0; si < n; si++)
+        llvm::errs() << (si ? "," : ":") << " arg " << p.streams[si].arg << " @0x"
+                     << llvm::utohexstr(r.copySlotBase[si]) << " stride " << r.copySlotStride[si];
+    llvm::errs() << "\n";
+    return true;
+}
+
 // Per-core copies (copyPlan): every core holds every stream, stream si on its own S2MM channel -- per stream a
 // chain of `slots` BDs, a counting F lock, `slots` E locks and its slots in that operand's own replaced windows.
 bool assignCopyCores(const DataflowPlan &p, const Used &u, PlanResources &r, std::string &why) {
@@ -184,26 +285,9 @@ bool assignCopyCores(const DataflowPlan &p, const Used &u, PlanResources &r, std
                   std::to_string(s.slots) + " BDs, " + std::to_string(s.slots + 1) + " locks)";
             return false;
         }
-        int64_t lo = INT64_MAX, hi = 0, total = 0;
-        try {
-            for (const CoreMemSlot &m : ResourceMgr::instance()->coreMemAllocator().getAllocations())
-                if (m.ownerId == s.arg) {
-                    lo = std::min<int64_t>(lo, m.address), hi = std::max<int64_t>(hi, m.address + m.size);
-                    total += m.size;
-                }
-        } catch (...) {
-        }
-        // the allocator aligns each window (32 B): slots step by the aligned chunk, the span must hold them
-        const int64_t stride = (s.chunkBytes() + 31) / 32 * 32, need = (int64_t)(s.slots - 1) * stride + s.chunkBytes();
-        if (total == 0 || hi - lo < need || (s.parts > 1 && stride != s.chunkBytes())) {
-            why = "arg " + std::to_string(s.arg) + ": its core buffers (" + std::to_string(hi - lo) + " B from 0x" +
-                  llvm::utohexstr(lo) + ") cannot hold its copy (" + std::to_string(s.slots) + " slots of " +
-                  std::to_string(s.chunkBytes()) + " B, " + std::to_string(stride) + " B apart" +
-                  (s.parts > 1 ? "; parts need a 32-byte multiple chunk)" : ")");
-            return false;
-        }
-        r.copySlotBase[si] = lo, r.copySlotStride[si] = stride;
     }
+    if (!placeCopySlots(p, r, why))
+        return false;
     r.lockGo = p.persistent ? lk.run(1) : -1;
     if (p.persistent && r.lockGo < 0) {
         why = "no free core lock for the persistent kernel's go lock";
@@ -346,12 +430,17 @@ bool assignMemTiles(const DataflowPlan &p, const Used &u, PlanResources &r, std:
 bool assignShim(const DataflowPlan &p, const Used &u, PlanResources &r, std::string &why) {
     const PlanTarget &T = planTarget();
     r.shimBd.assign(p.streams.size(), std::vector<int>(p.meshCols, -1));
+    std::map<int, Pool> pools; // per shim column (a stream may read a mesh column's part from another column's shim)
     for (int c = 0; c < p.meshCols; c++) {
-        const Tile t{p.colLo + c, 0};
-        Pool bd = poolOver(u.bds, {t}, 0, T.shimBds);
         for (size_t si = 0; si < p.streams.size(); si++) {
-            if (!memtileUse(p, p.streams[si], p.colLo + c).present)
+            const MemtileUse mu = memtileUse(p, p.streams[si], p.colLo + c);
+            if (!mu.present)
                 continue;
+            const Tile t{mu.shimRoute->src.col, 0};
+            auto it = pools.find(t.col);
+            if (it == pools.end())
+                it = pools.emplace(t.col, poolOver(u.bds, {t}, 0, T.shimBds)).first;
+            Pool &bd = it->second;
             if ((r.shimBd[si][c] = bd.run(1, 1, /*top*/ true)) < 0) {
                 why = "shim " + tileStr(t) + ": no free BD for stream " + std::to_string(p.streams[si].arg);
                 return false;
@@ -446,7 +535,8 @@ bool adoptPinned(const DataflowPlan &p, const Used &u, PlanResources &r, std::st
                 const int b = pin.shimBd[si][c];
                 if (b < 0)
                     continue;
-                if (clash(u.bds, {p.colLo + (int)c, 0}, b, T.shimBds, "shim BD"))
+                const MemtileUse mu = memtileUse(p, p.streams[si], p.colLo + (int)c);
+                if (clash(u.bds, {mu.present ? mu.shimRoute->src.col : p.colLo + (int)c, 0}, b, T.shimBds, "shim BD"))
                     return false;
                 r.shimBd[si][c] = b;
             }

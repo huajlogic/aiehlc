@@ -9,6 +9,7 @@
 //   materializeKernelPlan -> dfschedule ops in the kernel module (cores, declaretile.self)
 //   lowerKernelPlanOps    kernel module plan ops -> the core's KERNELCONFIGOFFLOAD text
 
+#include <cstdlib>
 #include "dataflowplan.h"
 
 #include "dfschedulemanager.h"
@@ -45,8 +46,13 @@ std::vector<const PlanRoute *> routesOf(const DataflowPlan &p, int arg, bool fro
 
 MemtileUse memtileUse(const DataflowPlan &p, const PlanStream &s, int col) {
     MemtileUse u;
-    auto in = routesOf(p, s.arg, true, col);
-    if (in.size() != 1 || in[0]->dsts.size() != 1)
+    // the stream's shim route into this column's MemTile; its shim is usually the column's own, but a plan may
+    // read a column's part from another column's shim (AIEHLC_PLAN_SHIM_COLS)
+    std::vector<const PlanRoute *> in;
+    for (const auto &r : p.routes)
+        if (r.arg == s.arg && r.srcShim && r.dsts.size() == 1 && r.dsts[0].first.col == col)
+            in.push_back(&r);
+    if (in.size() != 1)
         return u;
     u.shimRoute = in[0];
     u.mt = in[0]->dsts[0].first;
@@ -69,13 +75,126 @@ MemtileUse memtileUse(const DataflowPlan &p, const PlanStream &s, int col) {
         }
     } else {
         u.chunksPerTile = s.chunks;
-        u.bytes = (int64_t)s.hostRows.size() * s.chunks * chunk;
+        for (const PlanRoute *r : u.out) {
+            const int g = s.groupOfHostRow(r->dsts[0].first.row - p.coreRowBase);
+            if (g >= 0 && std::find(u.groups.begin(), u.groups.end(), g) == u.groups.end())
+                u.groups.push_back(g);
+        }
+        std::sort(u.groups.begin(), u.groups.end());
+        u.bytes = (int64_t)u.groups.size() * s.chunks * chunk;
         // held whole: one S2MM load, a chain of as many BDs as the MemTile BD length field needs
         const int64_t maxBd = planTarget().memBdMaxLenWords * planTarget().bdWordBytes;
         u.s2mmBds = (int)((u.bytes + maxBd - 1) / maxBd), u.mm2sBds.assign(u.out.size(), 1), u.locks = 2;
     }
     u.present = !u.out.empty();
     return u;
+}
+
+const DdrZones &ddrZones() {
+    static DdrZones z;
+    static bool read = false;
+    if (read)
+        return z;
+    read = true;
+    const char *e = std::getenv("AIEHLC_PLAN_DDR_ZONES");
+    if (!e || !*e)
+        return z;
+    char *end = nullptr;
+    const long page = std::strtol(e, &end, 0);
+    std::vector<int> zone;
+    while (end && (*end == ':' || *end == ',')) {
+        const char *q = end + 1;
+        const long v = std::strtol(q, &end, 0);
+        if (end == q)
+            break;
+        zone.push_back((int)v);
+    }
+    int zones = 0;
+    for (int v : zone)
+        zones = std::max(zones, v + 1);
+    std::vector<int> count(zones, 0);
+    bool ok = page >= 64 && (page & (page - 1)) == 0 && !zone.empty() && (!end || !*end);
+    for (int v : zone) {
+        ok = ok && v >= 0;
+        if (v >= 0)
+            count[v]++;
+    }
+    for (int n : count)
+        ok = ok && n == count[0] && n > 0;
+    if (!ok) {
+        llvm::errs() << "[DataflowPlan] ERROR: AIEHLC_PLAN_DDR_ZONES=\"" << e << "\": want <page bytes (a power of "
+                     << "two)>:<zone per mesh column, ...> with every zone used by the same number of columns\n";
+        std::exit(1);
+    }
+    z.page = page, z.zones = zones, z.zone = zone;
+    return z;
+}
+
+bool streamZoned(const DataflowPlan &p, const PlanStream &s, int64_t &len) {
+    const DdrZones &z = ddrZones();
+    if (!z.page || (int)z.zone.size() != p.meshCols || s.stage != "memtile_ring" || repeatsPerRound(s) || s.rounds != 1)
+        return false;
+    len = -1;
+    for (int c = 0; c < p.meshCols; c++) {
+        const MemtileUse u = memtileUse(p, s, p.colLo + c);
+        const int64_t l = u.present ? u.chunksPerTile * s.chunkBytes() : 0;
+        if (l <= 0 || l % z.page || (len >= 0 && l != len))
+            return false;
+        len = l;
+    }
+    return true;
+}
+
+int64_t zonedColumnOffset(int c, int64_t len) {
+    const DdrZones &z = ddrZones();
+    int rank = 0; // the column's region: its rank among the columns of its zone
+    for (int i = 0; i < c; i++)
+        rank += z.zone[i] == z.zone[c];
+    return (int64_t)rank * z.zones * len + (int64_t)z.zone[c] * z.page;
+}
+
+int sharedShimColumn(const DataflowPlan &p, const PlanStream &s, int c) {
+    int64_t zl = 0;
+    if (streamZoned(p, s, zl) || (s.stage == "memtile_ring" && repeatsPerRound(s)))
+        return c;
+    const size_t groups = s.hostRows.size();
+    int strips = 0;
+    for (int x : s.strips)
+        strips = std::max(strips, x + 1);
+    const int64_t stripStep = s.stripStep ? s.stripStep : s.tensorRows / std::max(strips, 1);
+    auto sig = [&](int col) {
+        std::vector<int64_t> v;
+        const MemtileUse u = memtileUse(p, s, p.colLo + col);
+        if (!u.present)
+            return v;
+        v.push_back(u.chunksPerTile);
+        v.push_back((int64_t)u.out.size());
+        for (const PlanRoute *r : u.out) {
+            v.push_back(r->dsts[0].first.row);
+            v.push_back(r->dsts[0].second);
+        }
+        v.push_back(-1);
+        for (int q : u.parities)
+            v.push_back(q);
+        v.push_back(-1);
+        for (size_t g = 0; g < groups; g++) { // where the strip starts in the tensor, as aiehlc_plan_arrange reads it
+            const int strip = col * groups + g < s.strips.size() ? s.strips[col * groups + g] : -1;
+            if (strip < 0) {
+                v.push_back(-2 - col);
+                continue;
+            }
+            v.push_back(strip < (int)s.stripRowBase.size() ? s.stripRowBase[strip] : strip * stripStep);
+            v.push_back(strip < (int)s.stripColBase.size() ? s.stripColBase[strip] : 0);
+        }
+        return v;
+    };
+    const std::vector<int64_t> mine = sig(c);
+    if (mine.empty())
+        return c;
+    for (int c0 = 0; c0 < c; c0++)
+        if (sig(c0) == mine)
+            return c0;
+    return c;
 }
 
 namespace {
@@ -235,7 +354,7 @@ bool deriveResident(DataflowPlan &p, size_t si, std::string &why) {
         p.locks.push_back({t, m.locks[1], 1, keep ? 0 : -1, false, keep});
         p.locks.back().tag = mtag(si, c, "lock", 1);
         // the load: u.s2mmBds chained BDs (the first takes the free lock, the last releases the replays)
-        const int64_t total = groups * bLen, nIn = u.s2mmBds;
+        const int64_t total = (int64_t)u.groups.size() * bLen, nIn = u.s2mmBds;
         const int64_t piece = (total / nIn + T.bdWordBytes - 1) / T.bdWordBytes * T.bdWordBytes;
         for (int64_t i = 0, off = 0; i < nIn; i++, off += piece) {
             const bool first = i == 0, last = i == nIn - 1;
@@ -265,7 +384,8 @@ bool deriveResident(DataflowPlan &p, size_t si, std::string &why) {
                 return false;
             }
             Dims d = {{1, in}, {in, out}, {B.channels * chunkW, B.chunks / B.channels}};
-            p.bds.push_back({t, m.bdOut[k], m.addr + g * bLen + q * chunk, bLen / B.channels, d, 0, 0, m.locks[0], -1,
+            const int64_t li = std::find(u.groups.begin(), u.groups.end(), g) - u.groups.begin(); // its place here
+            p.bds.push_back({t, m.bdOut[k], m.addr + li * bLen + q * chunk, bLen / B.channels, d, 0, 0, m.locks[0], -1,
                              m.locks[0], 1, -1});
             p.bds.back().tag = mtag(si, c, "out", (int)k, 0);
             p.channels.push_back({t, false, r->srcCh, m.bdOut[k], B.rounds, false});
@@ -293,8 +413,12 @@ void deriveCopySlots(DataflowPlan &p, const std::vector<Tile> &cores) {
         const int64_t chunk = s.chunkBytes(), part = chunk / s.parts,
                       slotStride = s.parts > 1 ? part : r.copySlotStride[si], stride = (int64_t)s.slots * slotStride;
         const auto [in, out] = splitWords(part / T.bdWordBytes, T.coreBdMaxWrap);
+        // the third dim only interleaves parts (wrap 0); its step is a 13-bit field in a core BD (max 8191 words,
+        // xaie2psgbl_params.h *_D2_STEPSIZE_WIDTH): slots placed far apart (first-fit over scattered windows,
+        // planresource.cpp) overflowed it into the neighbouring fields and the copy BD hung -- unused, so 0
+        const int64_t d2step = (s.parts == 1 && stride / T.bdWordBytes > 8191) ? 0 : stride / T.bdWordBytes;
         for (int k = 0; k < s.slots; k++) {
-            Dims d = {{1, in}, {in, out}, {stride / T.bdWordBytes, 0}};
+            Dims d = {{1, in}, {in, out}, {d2step, 0}};
             p.bds.push_back({cores, r.copyBd[si] + k, r.copySlotBase[si] + k * slotStride, chunk, d, 0, 0,
                              r.copyE[si] + k, -1, r.copyF[si], 1, r.copyBd[si] + (k + 1) % s.slots});
             p.bds.back().tag = "copy/" + std::to_string(si) + "/bd/" + std::to_string(k);
@@ -491,8 +615,26 @@ bool checkStream(const DataflowPlan &p, const PlanStream &s, std::string &why) {
                 why = S + "the ring does not divide column " + str(c) + "'s chunk stream";
                 return false;
             }
-        } else if ((int)u.out.size() != (int)groups * s.channels) {
-            why = S + "MemTile of column " + str(c) + " needs one replay route per strip group and channel";
+        } else {
+            // a held stream: a MemTile either replays every strip group (the GEMM B layout) or -- a broadcast with
+            // one strip per mesh row, each staged in its own column's MemTile -- just its own; then the columns
+            // together must serve every strip, as for a ring
+            for (const PlanRoute *r : u.out) {
+                const int g = s.groupOfHostRow(r->dsts[0].first.row - p.coreRowBase);
+                if (g >= 0)
+                    served.insert({s.strips[c * groups + g], r->dsts[0].second - s.channel});
+            }
+            if ((int)u.out.size() != (int)groups * s.channels && s.share != "broadcast") {
+                why = S + "MemTile of column " + str(c) + " needs one replay route per strip group and channel";
+                return false;
+            }
+        }
+    }
+    if (s.stage == "memtile" && s.share == "broadcast") {
+        const std::set<int> strips(s.strips.begin(), s.strips.end());
+        if (served.size() != strips.size() * s.channels) {
+            why = S + "the MemTiles serve " + str((int)served.size()) + " (strip, parity) streams, the layout needs " +
+                  str((int)(strips.size() * s.channels));
             return false;
         }
     }
@@ -583,21 +725,40 @@ bool deriveDmaProgram(DataflowPlan &p, std::string &why) {
         // the columns one after the other (aiehlc_plan_arrange)
         const int64_t chunk = s.chunkBytes();
         const bool ring = s.stage == "memtile_ring";
-        int64_t off = 0;
+        int64_t off = 0, zlen = 0;
+        std::vector<int64_t> colAt(p.meshCols, 0);
+        const bool zoned = streamZoned(p, s, zlen);
+        if (zoned)
+            llvm::outs() << "[DataflowPlan] arg " << s.arg << ": DDR zones, " << ddrZones().zones << " x "
+                         << ddrZones().page << " B pages, " << zlen << " B per column\n";
         for (int c = 0; c < p.meshCols; c++) {
             const MemtileUse u = memtileUse(p, s, p.colLo + c);
             if (!u.present)
                 continue;
             const int64_t len = u.chunksPerTile * chunk;
-            const int reps = ring ? s.rounds : (int)s.hostRows.size();
+            const int reps = ring ? s.rounds : (int)u.groups.size();
             const bool again = ring && repeatsPerRound(s);
-            p.shimBds.push_back({p.colLo + c, u.shimRoute->srcCh, p.res.shimBd[si][c], s.arg, true, off, len,
-                                 shimChunkDims(s, u.chunksPerTile), again ? 0 : len, again ? 1 : reps, reps,
-                                 !ring && s.residentLaunches});
+            Dims dims = shimChunkDims(s, u.chunksPerTile);
+            int64_t at = off;
+            const int c0 = sharedShimColumn(p, s, c);
+            if (c0 != c) // the same bytes as an earlier column's part: read that region
+                at = colAt[c0];
+            colAt[c] = at;
+            if (zoned) { // read a page, skip the other zones' pages: {1, in} {in, out} words, then a step of zones
+                         // pages
+                const DdrZones &z = ddrZones();
+                const int w = planTarget().bdWordBytes;
+                const auto [in, out] = splitWords(z.page / w, planTarget().shimBdMaxWrap);
+                dims = {{w, in}, {in * w, out}, {z.zones * z.page, len / z.page}};
+                at = zonedColumnOffset(c, len);
+            }
+            p.shimBds.push_back({u.shimRoute->src.col, u.shimRoute->srcCh, p.res.shimBd[si][c], s.arg, true, at, len,
+                                 dims, again ? 0 : len, again ? 1 : reps, reps, !ring && s.residentLaunches});
             p.shimBds.back().tag = "shim/" + std::to_string(si) + "/" + std::to_string(c);
             // the same part again every round: no BD iteration (its step field holds step - 1, so a step of 0
             // cannot be written -- it wraps to the largest step), only the channel start's repeat re-reads it
-            off += (again ? 1 : reps) * len;
+            if (c0 == c)
+                off += (again ? 1 : reps) * len;
         }
     }
     if (p.copyPlan())

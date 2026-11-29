@@ -514,13 +514,16 @@ reverted to the 2026-10-20 engine (~1.61 ms/image at B=32): the faster kernels
 (1.364 ms) hang ~1 run in 3 in residual layers (skill **shimctrlpushloss**).
 
 **Qwen3.5-9B on VEK385_2** (the board the scripts call `palmyra`; `src/APP/qwen/`, README there; plan + log
-`doc/plan/qwen_palmyra.md`): a 9B LLM answering on one board, baremetal, no llama.cpp. **6.9–8.0 tok/s
+`doc/plan/qwen_palmyra.md`): a 9B LLM answering on one board, baremetal, no llama.cpp. **9.0–10.4 tok/s
 decode** on palmyra-14 (two MTP drafts per verify pass, six worker A78 cores for the CPU parts -- skill
-**a78workercores**), 9.2 tok/s on the web page's prompt; 85 % of the time is the AIE reading weights at the board's
-DDR rate (~26 GB/s, independent of the mesh shape), which caps decode near 11 tok/s. Weight matrices on the AIE:
+**a78workercores**), 12 tok/s on the web page's prompt, tokens identical to the first working build: a 4 x 8 mesh
+reading the weights through 8 shim columns placed by DRAM channel (0.281 ms / 31.7 GB/s per 4096² launch on the
+4 KB-interleave PDI, skill **planddrzones**; 4 x 4 on the default PDI: 7.7–8.9 tok/s, 0.338 ms) after the runtime
+stopped re-arming the plan over the config bus every launch (skill **planlaunchmmio**). 82 % of the time is still
+the AIE reading weights. Weight matrices on the AIE:
 `aie/qwen_gemv_kernel.cc`, y[4096][M≤4] = W·x, int4 x int8 `mmul<4,16,16>`, written as the data is laid out
 (w = `[row block][k chunk][8704 B]` by the linear core index, x whole; skill **naturalkernelplan**) -- the compiler
-derives the per-core MemTile-ring streams and x broadcast; persistent kernel, 0.352 ms / 25.3 GB/s per 4096² launch; built as an aiehlc library
+derives the per-core MemTile-ring streams and x broadcast; persistent kernel; built as an aiehlc library
 (`libqwen_gemv_lib.a`, `qwen_gemv_launch`). The rest is a C engine on one A78 (`engine/`: Gated DeltaNet with a
 two-bank state for MTP rollback, lazy decay, gated attention, MTP drafts on a 16 K frequency-ordered vocabulary,
 NEON helpers). Weights: `tools/qwen_convert.py --plan-header <lib build>/aiehlc_plan.h` → a 4.98 GB v7 blob, every
@@ -533,6 +536,19 @@ hold the 9B** (A78 sees 2 + 2 GB). Goal 1 (the GEMM weights-streamed / activatio
 reached 85–87 % of peak after `plandma.cpp` learned to load a held B > one MemTile BD as a BD chain.
 Traps: x/y cached + explicit flush (uncached A78 stores ~0.5 GB/s); a library from before the routing fix
 needs a rebuild (skill **aiehlclibraryrouting**).
+
+**Open-Jev 9B on palmyra** (`src/APP/jev/`, plan + log `doc/plan/jev_palmyra.md`, tutorial site `jev.md`): a
+9B decision model (Qwen3.5-9B + LoRA + 4096 -> 1 head) scored per candidate = prefill only. J2 runs it on the
+Qwen engine (10 tok/s). J3 prefill GEMM `aie/jev_prefill_kernel.cc`: one Q4G64 weight chunk held per core, x token
+blocks streamed, the M x 16 fp32 output block is the accumulator, bf16 epilogue (`JP_EPI_BF16`, `conv_even`):
+x held in the column's MemTile (`JP_X_KEEP`): **1.372 ms per 4096 x 4096 x 112 launch on 4 x 8 with DDR zones
+(1.37 TMAC/s, 188 GEMM-equivalent tok/s)**, bit-exact to a bf16-faithful reference; now bound by each core's x
+stream (~4 GB/s port). Column-gathered y (`JP_YCOL=1`) scales it to the whole array: **4 x 32 (128 cores, 32
+zoned shim columns) 0.466 ms = 4.04 TMAC/s, 554 GEMM-equivalent tok/s**, GOLDEN PASS -- after fixing the KCO window
+numbering (host vs kernel BD/lock ids, skill **kcowindownumbering**), > 32-tile ctrl kernel load, table-driven KCO
+dispatch (16 KB PM) and `ACR_MAX_OPS`. Token rows (`JP_TR=1`: rows = token groups, w multicast per column, x held per row) reach 705 tok/s; with int8 + two row blocks per x pass + precomputed conversion in K halves (`JP_W8H/JP_W8PRE/JP_W8HC`) **923 tok/s (320 tokens in 0.799 ms, 6.72 TMAC/s)**. End to end on the board (prefill blob `tools/jev_prefill_blob.py`, `engine/jev_aie.c`, `board/jev_main.c -DJEV_PREFILL`): 26 tok/s at 107 tokens, now A78-bound; x must be `JP_X_HELD` and launch-ahead off (skill **planinputrewrite**). An int8 `mmul<8,8,8>` path (`JP_W8`, per-chunk
+conversion, power-of-two row scale) is GOLDEN PASS but fits only at M = 64. Wider than 8 columns needs the column gather (`-DJP_YCOL=1`), which hangs
+on the board (open). Skills **plancopyslots**, **aie2psfp32epilogue**.
 
 ### Dataflow options on kernel-only kernels (`.depth` / `.resident` / `.tile`)
 
@@ -1084,6 +1100,12 @@ Read the matching skill when the task fits:
 | Mesh wider than 4 columns builds + flowcheck OK but hangs (`wait_io TIMEOUT` on some columns), `[OOO ShimBD] ... bd_id=16`, routing packet ids skipping 16, a one-row mesh computing garbage; "is a wider mesh faster" (no: DDR total) | widemeshgather |
 | Mesh wider than 4 x 4: `bad_optional_access` abort after `Allocated DataIO` lines, `out of packet ids`, `too many tiles (24) for load_kernel_group`, gemm_autotile `packet ids free` | meshsizelimits |
 | Kernel-only GEMM with `output_tile_major` (bf16 C as `N x 2` bytes) GOLDEN FAILs ~everywhere with right values at wrong places; no `routing.tiling`; output BD `len=0` hang; bf16 output one ulp off (floor rounding) | kbtilemajoroutput |
+| A persistent dataflow-plan launch slower in the application than in its self-test, or slower when the tensor's DDR address moves between launches (whole shim BD rewrite, channel starts, go locks per launch); `AIEHLC_PLAN_AHEAD` / `__Runtime_plan_ahead`; `unterminated #ifdef` in the trace harness from a comment on an `#ifdef` line | planlaunchmmio |
+| Dataflow plan through more shim columns / per DRAM channel (`AIEHLC_PLAN_DDR_ZONES`, `AIEHLC_PLAN_SHIM_COLS`, `AIEHLC_PALMYRA_COLS`); zoned build no faster (core-bound); `not a rearrangement of a launch` from qwen_convert.py; x copied once per mesh column | planddrzones |
+| KCO + dataflow plan hangs only with a column-gathered output (host books output BDs 0/1, kernel.cc programs 4/5); > 32 tiles with the control plane; `aiehlc_ctrlpkt: encode failed`; `ctrl_plan: planner rc=3` | kcowindownumbering |
+| Persistent plan kernel passes its self-test but gives input-independent / wrong results in the app: input `.keep` across launches, or launch-ahead reads a buffer before the host rewrites it | planinputrewrite |
+| Dataflow plan with two depth-2 copy streams computes garbage (a core's w block holds x bytes, even rows `inf`); `[DataflowPlan] copy slots: the args' windows interleave`; a DDR image larger than the tensor (`aiehlc_plan_bytes`) | plancopyslots |
+| AIE2PS kernel with a per-group float scale ~10x slower than its MACs (fp32 vector math is emulated); bf16 epilogue biased (floor rounding, `conv_even`) | aie2psfp32epilogue |
 | Dataflow-plan GEMM at a new shape hangs on the B input shims or GOLDEN FAILs ~96 % of outputs; B exactly 512 KiB per MemTile; shim BD `iter_step_size=0`; a channel started > 256 times | planbdfieldlimits |
 | A hand-written GemmSpace GEMM (simplematmul2) hangs in `wait_io TIMEOUT ... dir=1` / watchdog after a compiler update; `startio(..., 4)` became `(..., 1)`; `3D K BD is already the whole walk ... repeat 4 -> 1` | kwalkrepeatcollapse |
 | A launch slower after merging main with identical kernel / routing / DMA program: `__aie_launch` now invalidates every output (`__Runtime_sync_for_cpu`) -- allocate outputs uncached | postlaunchoutputinval |
