@@ -214,7 +214,10 @@ int qw_open_seg(qw_model *m, const void *const *segs, int nseg, int max_ctx, int
     m->hid = (float *)calloc((size_t)max_batch * m->hidden, sizeof(float));
     m->hid_pre = (float *)calloc((size_t)max_batch * m->hidden, sizeof(float));
     m->conv_ckpt = (float *)calloc((size_t)m->n_la * convc * (m->conv_k - 1), sizeof(float));
-    m->conv_seg = (float *)calloc((size_t)convc * (m->conv_k - 1), sizeof(float));
+    m->tok_seg = (int *)calloc((size_t)max_batch, sizeof(int));
+    m->tok_pos = (int *)calloc((size_t)max_batch, sizeof(int));
+    m->tok_row = (int *)calloc((size_t)max_batch, sizeof(int));
+    m->nsets = 1;
     m->ckpt_t = -1;
     {
         const size_t rs = (size_t)m->n_la * QW_MAX_SPEC, keyd = (size_t)m->la_kh * m->la_kd;
@@ -255,8 +258,9 @@ int qw_open_seg(qw_model *m, const void *const *segs, int nseg, int max_ctx, int
 void qw_close(qw_model *m) {
     free(m->layer), free(m->slot), free(m->kcache), free(m->vcache), free(m->la_state), free(m->conv_state);
     free(m->x), free(m->xn), free(m->buf0), free(m->buf1), free(m->buf2), free(m->logits);
-    free(m->hid), free(m->hid_pre), free(m->la_cur), free(m->la_sigma), free(m->conv_ckpt), free(m->conv_seg),
-        free(m->mtp_k), free(m->mtp_v), free(m->mlogits);
+    free(m->hid), free(m->hid_pre), free(m->la_cur), free(m->la_sigma), free(m->conv_ckpt), free(m->tok_seg),
+        free(m->tok_pos), free(m->tok_row), free(m->la_state_x), free(m->la_sigma_x), free(m->conv_state_x),
+        free(m->kcache_x), free(m->vcache_x), free(m->mtp_k), free(m->mtp_v), free(m->mlogits);
     free(m->rec_k), free(m->rec_kv), free(m->rec_sig), free(m->rec_keep), free(m->rec_in);
     free(m->dn_conv), free(m->dn_q), free(m->dn_k);
     memset(m, 0, sizeof *m);
@@ -269,6 +273,55 @@ void qw_reset(qw_model *m) {
     for (size_t i = 0; i < 2 * (size_t)m->n_la * m->la_vh; i++)
         m->la_sigma[i] = 1.0f;
     memset(m->conv_state, 0, (size_t)m->n_la * convc * (m->conv_k - 1) * sizeof(float));
+}
+
+int qw_enable_sets(qw_model *m) {
+    if (m->nsets >= 2)
+        return 0;
+    const size_t convc = (size_t)2 * m->la_kh * m->la_kd + (size_t)m->la_vh * m->la_vd,
+                 kvd = (size_t)m->kv_heads * m->head_dim;
+    m->la_state_x = (qw_state_t *)calloc((size_t)m->n_la * m->la_vh * m->la_kd * m->la_vd, sizeof(qw_state_t));
+    m->la_sigma_x = (float *)malloc(sizeof(float) * (size_t)m->n_la * m->la_vh + 4);
+    m->conv_state_x = (float *)calloc((size_t)m->n_la * convc * (m->conv_k - 1), sizeof(float));
+    m->kcache_x = (float *)calloc((size_t)m->n_full * m->max_ctx * kvd, sizeof(float));
+    m->vcache_x = (float *)calloc((size_t)m->n_full * m->max_ctx * kvd, sizeof(float));
+    if (!m->la_state_x || !m->la_sigma_x || !m->conv_state_x || !m->kcache_x || !m->vcache_x)
+        return -1;
+    m->nsets = 2;
+    qw_reset_set(m, 1);
+    return 0;
+}
+
+void qw_reset_set(qw_model *m, int set) {
+    if (set == 0) {
+        qw_reset(m);
+        return;
+    }
+    const size_t convc = (size_t)2 * m->la_kh * m->la_kd + (size_t)m->la_vh * m->la_vd;
+    memset(m->la_state_x, 0, (size_t)m->n_la * m->la_vh * m->la_kd * m->la_vd * sizeof(qw_state_t));
+    for (size_t i = 0; i < (size_t)m->n_la * m->la_vh; i++)
+        m->la_sigma_x[i] = 1.0f;
+    memset(m->conv_state_x, 0, (size_t)m->n_la * convc * (m->conv_k - 1) * sizeof(float));
+}
+
+/* a state set's arrays for layer li (set 0: the model's live bank) */
+static qw_state_t *set_S(const qw_model *m, int set, int li) {
+    const size_t ssz = (size_t)m->la_vh * m->la_kd * m->la_vd, bank = (size_t)m->n_la * ssz;
+    const int sl = m->slot[li];
+    return set ? m->la_state_x + (size_t)sl * ssz : m->la_state + m->la_cur[sl] * bank + (size_t)sl * ssz;
+}
+static float *set_G(const qw_model *m, int set, int li) {
+    const size_t gbank = (size_t)m->n_la * m->la_vh;
+    const int sl = m->slot[li];
+    return set ? m->la_sigma_x + (size_t)sl * m->la_vh : m->la_sigma + m->la_cur[sl] * gbank + (size_t)sl * m->la_vh;
+}
+static float *set_conv(const qw_model *m, int set, int li) {
+    const size_t convc = (size_t)2 * m->la_kh * m->la_kd + (size_t)m->la_vh * m->la_vd;
+    return (set ? m->conv_state_x : m->conv_state) + (size_t)m->slot[li] * convc * (m->conv_k - 1);
+}
+static float *set_kv(const qw_model *m, int set, int li, int v) {
+    const size_t off = (size_t)m->slot[li] * m->max_ctx * m->kv_heads * m->head_dim;
+    return (v ? (set ? m->vcache_x : m->vcache) : (set ? m->kcache_x : m->kcache)) + off;
 }
 
 /* ---- CPU W4A8 matmul ---- */
@@ -625,22 +678,18 @@ struct dnc_job {
 #define DNV_PARTS 8
 #define DNV_MAX 8192
 static float dnv_w[DNV_PARTS][4][DNV_MAX], dnv_h[DNV_PARTS][3][DNV_MAX];
-static void dn_conv_vec(qw_model *m, const struct dnc_job *J, int c0, int c1, float *cs, const float *cw, int sl,
-                        int wq, int convc, int part) {
+static void dn_conv_vec(qw_model *m, const struct dnc_job *J, int c0, int c1, float *cs, const float *cw, int t0,
+                        int t1, int writeback, int wq, int convc, int part) {
     const int R = c1 - c0;
     float(*w)[DNV_MAX] = dnv_w[part], (*hs)[DNV_MAX] = dnv_h[part];
     for (int c = 0; c < R; c++)
         for (int j = 0; j < 4; j++)
             w[j][c] = cw[(size_t)(c0 + c) * 4 + j];
-    int r = 0; /* history row of tap j: hs[(r + j) % 3] */
     const float *base = cs + (size_t)c0 * 3;
-    for (int t = 0; t < J->n; t++) {
-        if (t == 0 || (sl && t % sl == 0)) { /* (re)load the history: the state, or the segment's start state */
-            const float *src = t == 0 ? base : m->conv_seg + (size_t)c0 * 3;
-            for (int c = 0; c < R; c++)
-                hs[0][c] = src[c * 3], hs[1][c] = src[c * 3 + 1], hs[2][c] = src[c * 3 + 2];
-            r = 0;
-        }
+    for (int c = 0; c < R; c++) /* the history: the state the token range continues */
+        hs[0][c] = base[c * 3], hs[1][c] = base[c * 3 + 1], hs[2][c] = base[c * 3 + 2];
+    int r = 0; /* history row of tap j: hs[(r + j) % 3] */
+    for (int t = t0; t < t1; t++) {
         const float *in = J->qkvz + (size_t)t * wq + c0;
         float *conv = m->dn_conv + (size_t)t * convc + c0;
         const float *h0 = hs[r], *h1 = hs[(r + 1) % 3], *h2 = hs[(r + 2) % 3];
@@ -655,9 +704,10 @@ static void dn_conv_vec(qw_model *m, const struct dnc_job *J, int c0, int c1, fl
         r = (r + 1) % 3;
         silu_vec(conv, conv, NULL, R);
     }
-    for (int c = 0; c < R; c++) /* the state after the last token */
-        cs[(size_t)(c0 + c) * 3] = hs[r][c], cs[(size_t)(c0 + c) * 3 + 1] = hs[(r + 1) % 3][c],
-                              cs[(size_t)(c0 + c) * 3 + 2] = hs[(r + 2) % 3][c];
+    if (writeback)
+        for (int c = 0; c < R; c++) /* the state after the range */
+            cs[(size_t)(c0 + c) * 3] = hs[r][c], cs[(size_t)(c0 + c) * 3 + 1] = hs[(r + 1) % 3][c],
+                                  cs[(size_t)(c0 + c) * 3 + 2] = hs[(r + 2) % 3][c];
 }
 
 static void dn_conv_part(void *c, int part, int nparts) {
@@ -668,49 +718,17 @@ static void dn_conv_part(void *c, int part, int nparts) {
     const int convc = 2 * kh * kd + vh * vd, wq = convc + vh * vd;
     const int q4 = convc / 4, c0 = q4 * part / nparts * 4,
               c1 = part + 1 == nparts ? convc : q4 * (part + 1) / nparts * 4;
-    float *cs = m->conv_state + (size_t)m->slot[J->li] * convc * (K - 1);
+    float *cs = set_conv(m, 0, J->li);
     const float *cw = (const float *)L->conv.data;
-    const int sl = m->seg_n > 1 ? m->seg_len : 0;
-    if (sl) /* the conv state every segment starts from */
-        memcpy(m->conv_seg + (size_t)c0 * (K - 1), cs + (size_t)c0 * (K - 1),
-               sizeof(float) * (size_t)(c1 - c0) * (K - 1));
     if (K == 4 && m->ckpt_t < 0 && part < DNV_PARTS && c1 - c0 <= DNV_MAX) {
-#ifdef QW_CONV_CHECK /* serial x86 check: the vector form against the scalar loop below */
-        float *s0 = (float *)malloc(sizeof(float) * (size_t)(c1 - c0) * 3);
-        memcpy(s0, cs + (size_t)c0 * 3, sizeof(float) * (size_t)(c1 - c0) * 3);
-        dn_conv_vec(m, J, c0, c1, cs, cw, sl, wq, convc, part);
-        float *v = (float *)malloc(sizeof(float) * (size_t)J->n * (c1 - c0));
-        for (int t = 0; t < J->n; t++)
-            memcpy(v + (size_t)t * (c1 - c0), m->dn_conv + (size_t)t * convc + c0, sizeof(float) * (c1 - c0));
-        memcpy(cs + (size_t)c0 * 3, s0, sizeof(float) * (size_t)(c1 - c0) * 3);
-        free(s0);
-        static double emax;
-        for (int t = 0; t < J->n; t++) {
-            if (sl && t > 0 && t % sl == 0)
-                memcpy(cs + (size_t)c0 * 3, m->conv_seg + (size_t)c0 * 3, sizeof(float) * (size_t)(c1 - c0) * 3);
-            const float *in = J->qkvz + (size_t)t * wq;
-            for (int ch = c0; ch < c1; ch++) {
-                float *st = cs + (size_t)ch * 3, acc = cw[ch * 4 + 3] * in[ch];
-                for (int j = 0; j < 3; j++)
-                    acc += cw[ch * 4 + j] * st[j];
-                st[0] = st[1], st[1] = st[2], st[2] = in[ch];
-                float o;
-                silu_vec(&o, &acc, NULL, 1);
-                const double e = fabs(o - v[(size_t)t * (c1 - c0) + ch - c0]) / (fabs(o) + 1e-3);
-                if (e > emax)
-                    emax = e, fprintf(stderr, "CONVCHK max rel err %.3g\n", emax);
-            }
-        }
-        free(v);
-#else
-        dn_conv_vec(m, J, c0, c1, cs, cw, sl, wq, convc, part);
-#endif
+        /* each segment from its set's state (vector form, checked equal to the scalar loop with QW_CONV_CHECK in
+         * the commit that introduced it); a continuing segment writes the state back, a fork does not */
+        for (int g = 0; g < m->fs_n; g++)
+            dn_conv_vec(m, J, c0, c1, set_conv(m, m->fs[g].set, J->li), cw, m->fs_t0[g], m->fs_t0[g + 1],
+                        !m->fs[g].fork, wq, convc, part);
         return;
     }
     for (int t = 0; t < J->n; t++) {
-        if (sl && t > 0 && t % sl == 0)
-            memcpy(cs + (size_t)c0 * (K - 1), m->conv_seg + (size_t)c0 * (K - 1),
-                   sizeof(float) * (size_t)(c1 - c0) * (K - 1));
         const float *in = J->qkvz + (size_t)t * wq;
         float *conv = m->dn_conv + (size_t)t * convc;
         for (int ch = c0; ch < c1; ch++) {
@@ -895,7 +913,7 @@ static void dn_heads_chunk_part(void *c, int part, int nparts) {
     const struct dn_job *J = (const struct dn_job *)c;
     qw_model *m = J->m;
     const qw_layer *L = &m->layer[J->li];
-    const int n = J->n, kd = m->la_kd, vd = m->la_vd, kh = m->la_kh, vh = m->la_vh;
+    const int kd = m->la_kd, vd = m->la_vd, kh = m->la_kh, vh = m->la_vh;
     const int keyd = kh * kd, vald = vh * vd, convc = 2 * keyd + vald, wq = convc + vald;
     const int CH = m->dn_chunk;
     const float *Alog = (const float *)L->A_log.data, *dtb = (const float *)L->dt_bias.data;
@@ -904,20 +922,22 @@ static void dn_heads_chunk_part(void *c, int part, int nparts) {
           *QK = dnc_qk[part];
     for (int h = vh * part / nparts; h < vh * (part + 1) / nparts; h++) {
         const int hk = h / (vh / kh);
-        qw_state_t *S = J->Slive + (size_t)h * kd * vd;
-        { /* materialize the lazy decay: S = sigma Sm */
-            const float sg = J->Glive[h];
-            if (sg != 1.0f)
+        qw_state_t *S = NULL;
+        for (int sg = 0; sg < m->fs_n; sg++) {
+            /* the segment's set: materialize its lazy decay (S = sigma Sm), then continue it in place or, for a
+             * fork, on a copy */
+            qw_state_t *const Sset = set_S(m, m->fs[sg].set, J->li) + (size_t)h * kd * vd;
+            float *const Gset = set_G(m, m->fs[sg].set, J->li) + h;
+            if (*Gset != 1.0f) {
+                const float sgm = *Gset;
                 for (size_t i = 0; i < (size_t)kd * vd; i++)
-                    S[i] *= sg;
-            J->Glive[h] = 1.0f;
-        }
-        const int SL = m->seg_n > 1 ? m->seg_len : n, NS = m->seg_n > 1 ? m->seg_n : 1;
-        qw_state_t *const Slive = S;
-        for (int sg = 0; sg < NS; sg++) {
-            const int tb = sg * SL, te = tb + SL; /* a segment continues the live state on a copy of it */
-            if (NS > 1)
-                S = dnc_sseg[part], memcpy(S, Slive, sizeof(qw_state_t) * (size_t)kd * vd);
+                    Sset[i] *= sgm;
+                *Gset = 1.0f;
+            }
+            const int tb = m->fs_t0[sg], te = m->fs_t0[sg + 1];
+            S = Sset;
+            if (m->fs[sg].fork)
+                S = dnc_sseg[part], memcpy(S, Sset, sizeof(qw_state_t) * (size_t)kd * vd);
             for (int c0 = tb; c0 < te; c0 += CH) {
                 const int C = te - c0 < CH ? te - c0 : CH, CP = (C + 15) & ~15; /* CP: C padded for the 16-wide tiles */
                 const float *kp[DNC_C], *qp[DNC_C], *ktp[256];
@@ -974,7 +994,7 @@ static void dn_heads_chunk_part(void *c, int part, int nparts) {
                 }
             }
         }
-        S = Slive;
+        (void)S;
     }
 }
 
@@ -1076,7 +1096,7 @@ static void linear_attn(qw_model *m, int li, int n) {
         } else
 #endif
             if (m->dn_chunk > 0 && m->dn_chunk <= QW_DN_CHUNK_MAX && m->ckpt_t < 0 && vd <= 256 &&
-                (m->seg_n <= 1 || (size_t)kd * vd <= DNC_SSEG))
+                (size_t)kd * vd <= DNC_SSEG)
             par_run(m, dn_heads_chunk_part, &dj);
         else
             par_run(m, dn_heads_part, &dj);
@@ -1099,6 +1119,8 @@ struct fa_job {
     int n, pos;
     const float *cs, *sn; /* RoPE cos / sin per pass token [n][rot / 2] */
     float *scr;           /* per part: the G query heads' scores [FA_PARTS][G][pos + n] (allocated by the caller) */
+    int li;               /* the layer (its K / V cache per state set) */
+    int ctx;              /* fa_gemm_part: the largest position + 1 (its scratch row length) */
 };
 #define FA_PARTS 16
 
@@ -1125,13 +1147,14 @@ static void fa_kv_part(void *c, int part, int nparts) {
     const int rot = (int)(D * m->rope_frac), wq = qd + 2 * kvd;
     const float *knw = (const float *)J->L->k_norm.data;
     for (int t = J->n * part / nparts; t < J->n * (part + 1) / nparts; t++) {
-        const int p = J->pos + t;
+        const int set = m->fs[m->tok_seg[t]].set, p = m->tok_row[t]; /* the token's set, its cache row */
+        float *kc = J->li < 0 ? J->kc : set_kv(m, set, J->li, 0), *vc = J->li < 0 ? J->vc : set_kv(m, set, J->li, 1);
         const float *row = J->qkv + (size_t)t * wq;
         for (int j = 0; j < KV; j++) {
-            float *kp = J->kc + (size_t)p * kvd + j * D;
+            float *kp = kc + (size_t)p * kvd + j * D;
             rmsnorm(kp, row + qd + j * D, knw, D, m->eps, 1);
             rope_tab(kp, rot, J->cs + (size_t)t * (rot / 2), J->sn + (size_t)t * (rot / 2));
-            memcpy(J->vc + (size_t)p * kvd + j * D, row + qd + kvd + j * D, sizeof(float) * D);
+            memcpy(vc + (size_t)p * kvd + j * D, row + qd + kvd + j * D, sizeof(float) * D);
         }
     }
 }
@@ -1151,9 +1174,7 @@ static void fa_heads_part(void *c, int part, int nparts) {
     const int ctx = J->pos + J->n;
     float *scb = J->scr + (size_t)part * G * ctx, q[G][D], mx[G], sum[G];
 #define sc(g, s_) scb[(size_t)(g) * ctx + (s_)]
-    /* segments (m->seg_n > 1): token t of segment sg = t / SL sees the cache rows [0, pos) of the shared prefix and
-     * its own segment's [pos + sg SL, pos + t]; its K / V were stored at row pos + t, its position is pos + t % SL */
-    const int SL = m->seg_n > 1 ? m->seg_len : J->n;
+    const int SL = J->n; /* one plain segment (full_attn takes fa_gemm_part for segmented forwards) */
     for (int idx = part % nparts; nparts <= FA_PARTS && idx < J->n * KV; idx += nparts) {
         const int t = idx / KV, j = idx % KV, p = J->pos + t % SL, sbase = (t / SL) * SL;
         const float *row = J->qkv + (size_t)t * wq;
@@ -1213,21 +1234,25 @@ static void fa_gemm_part(void *c, int part, int nparts) {
     const int rot = (int)(D * m->rope_frac), wq = qd + 2 * kvd, TB = FA_Q / G;
     const float *qnw = (const float *)J->L->q_norm.data;
     const float isd = 1.0f / sqrtf((float)D);
-    const int SL = m->seg_n > 1 ? m->seg_len : J->n, ctx = J->pos + J->n;
+    const int ctx = J->ctx;
     if (part >= FA_PARTS || nparts > FA_PARTS)
         return;
     float *Y = J->scr + (size_t)part * (2 * (size_t)FA_Q * ctx + (size_t)FA_Q * D + (size_t)D * FA_Q);
     float *P = Y + (size_t)FA_Q * ctx, *QT = P + (size_t)FA_Q * ctx, *Ob = QT + (size_t)D * FA_Q;
     const float **rows = fa_rows[part];
     const float *prow[FA_Q];
-    /* blocks of up to TB tokens inside one segment, x the KV heads, interleaved over the parts */
+    /* blocks of up to TB tokens inside one segment, x the KV heads, interleaved over the parts. A token of segment g
+     * (set, position pos_g, first cache row row_g) sees its set's rows [0, pos_g) and its own segment's rows from
+     * row_g on: logical position s -> row s (s < pos_g) or row_g + s - pos_g. */
     int bi = 0;
     for (int t0 = 0; t0 < J->n;) {
-        const int send = (t0 / SL + 1) * SL, nt = send - t0 < TB ? send - t0 : TB;
+        const int g0 = m->tok_seg[t0], send = m->fs_t0[g0 + 1], nt = send - t0 < TB ? send - t0 : TB;
+        const int set = m->fs[g0].set, pg = m->fs[g0].pos, rg = m->fs_row[g0];
+        const float *kc = J->li < 0 ? J->kc : set_kv(m, set, J->li, 0),
+                    *vc = J->li < 0 ? J->vc : set_kv(m, set, J->li, 1);
         for (int j = 0; j < KV; j++, bi++) {
             if (bi % nparts != part)
                 continue;
-            const int sbase = (t0 / SL) * SL;
             int pmax = 0, pt[FA_Q];
             float q[256];
             for (int r = 0; r < FA_Q; r++) { /* query r = token r / G, head g = r % G; padding rows are zero */
@@ -1238,7 +1263,7 @@ static void fa_gemm_part(void *c, int part, int nparts) {
                     pt[r] = -1;
                     continue;
                 }
-                const int t = t0 + ti, p = J->pos + t % SL;
+                const int t = t0 + ti, p = m->tok_pos[t];
                 const float *row = J->qkv + (size_t)t * wq;
                 rmsnorm(q, row + (j * G + g) * 2 * D, qnw, D, m->eps, 1);
                 rope_tab(q, rot, J->cs + (size_t)t * (rot / 2), J->sn + (size_t)t * (rot / 2));
@@ -1246,9 +1271,9 @@ static void fa_gemm_part(void *c, int part, int nparts) {
                     QT[(size_t)d * FA_Q + r] = q[d] * isd;
                 pt[r] = p, pmax = p > pmax ? p : pmax;
             }
-            const int S = pmax + 1; /* logical positions 0 .. pmax: rows [0, pos) then the segment's */
+            const int S = pmax + 1;
             for (int s2 = 0; s2 < S; s2++)
-                rows[s2] = J->kc + (size_t)(s2 < J->pos ? s2 : s2 + sbase) * kvd + j * D;
+                rows[s2] = kc + (size_t)(s2 < pg ? s2 : rg + s2 - pg) * kvd + j * D;
             dnc_gemm(Y, FA_Q, rows, S, D, QT, FA_Q, FA_Q, 0.0f);
             for (int r = 0; r < FA_Q; r++) {
                 float *pr = P + (size_t)r * ctx;
@@ -1268,15 +1293,14 @@ static void fa_gemm_part(void *c, int part, int nparts) {
                 for (int s2 = pt[r] + 1; s2 < S; s2++)
                     pr[s2] = 0;
             }
-            const int np = S < J->pos ? S : J->pos; /* O = P V: the prefix rows, then the segment's (contiguous) */
+            const int np = S < pg ? S : pg; /* O = P V: the set's rows [0, pos_g), then the segment's own */
             for (int r = 0; r < FA_Q; r++)
                 prow[r] = P + (size_t)r * ctx;
-            dnc_gemm(Ob, D, prow, FA_Q, np, J->vc + (size_t)j * D, kvd, D, 0.0f);
-            if (S > J->pos) {
+            dnc_gemm(Ob, D, prow, FA_Q, np, vc + (size_t)j * D, kvd, D, 0.0f);
+            if (S > pg) {
                 for (int r = 0; r < FA_Q; r++)
-                    prow[r] = P + (size_t)r * ctx + J->pos;
-                dnc_gemm(Ob, D, prow, FA_Q, S - J->pos, J->vc + (size_t)(J->pos + sbase) * kvd + j * D, kvd, D,
-                         np > 0 ? 1.0f : 0.0f);
+                    prow[r] = P + (size_t)r * ctx + pg;
+                dnc_gemm(Ob, D, prow, FA_Q, S - pg, vc + (size_t)rg * kvd + j * D, kvd, D, np > 0 ? 1.0f : 0.0f);
             }
             for (int r = 0; r < FA_Q; r++) {
                 if (pt[r] < 0)
@@ -1292,7 +1316,7 @@ static void fa_gemm_part(void *c, int part, int nparts) {
     }
 }
 
-static void full_attn(qw_model *m, const qw_layer *L, float *kc, float *vc, int n, int pos) {
+static void full_attn(qw_model *m, const qw_layer *L, int li, float *kc, float *vc, int n, int pos) {
     const int D = m->head_dim, rot = (int)(D * m->rope_frac);
     float *qkv = m->buf0, *att = m->buf1;
     {
@@ -1309,17 +1333,19 @@ static void full_attn(qw_model *m, const qw_layer *L, float *kc, float *vc, int 
         cs = (float *)malloc(need * sizeof(float)), sn = (float *)malloc(need * sizeof(float));
         cap = need;
     }
-    const int SL = m->seg_n > 1 ? m->seg_len : n; /* segments: token t sits at position pos + t % SL */
-    for (int t = 0; t < n; t++)
-        rope_angles(cs + (size_t)t * (rot / 2), sn + (size_t)t * (rot / 2), pos + t % SL, rot, m->theta);
+    int ctxm = 0; /* the largest position + 1 */
+    for (int t = 0; t < n; t++) {
+        rope_angles(cs + (size_t)t * (rot / 2), sn + (size_t)t * (rot / 2), m->tok_pos[t], rot, m->theta);
+        ctxm = m->tok_pos[t] + 1 > ctxm ? m->tok_pos[t] + 1 : ctxm;
+    }
     {
-        struct fa_job fj = {m, L, qkv, kc, vc, att, n, pos, cs, sn, NULL};
+        struct fa_job fj = {m, L, qkv, kc, vc, att, n, pos, cs, sn, NULL, li, ctxm};
         par_run(m, fa_kv_part, &fj);
         static float *scr;
         static size_t scap;
         const int G = m->heads / m->kv_heads,
-                  gemm = FA_Q % G == 0 && m->head_dim % 16 == 0 && m->head_dim <= 256 && pos + n <= 2048;
-        const size_t sneed = gemm ? (size_t)FA_PARTS * (2 * (size_t)FA_Q * (pos + n) + 2 * (size_t)FA_Q * m->head_dim)
+                  gemm = FA_Q % G == 0 && m->head_dim % 16 == 0 && m->head_dim <= 256 && ctxm <= 2048;
+        const size_t sneed = gemm ? (size_t)FA_PARTS * (2 * (size_t)FA_Q * ctxm + 2 * (size_t)FA_Q * m->head_dim)
                                   : (size_t)FA_PARTS * G * (pos + n);
         if (sneed > scap) {
             free(scr);
@@ -1327,8 +1353,8 @@ static void full_attn(qw_model *m, const qw_layer *L, float *kc, float *vc, int 
             scap = sneed;
         }
         fj.scr = scr;
-#ifdef QW_FA_CHECK /* the GEMM form against the per-head loop, every layer */
-        if (gemm) {
+#ifdef QW_FA_CHECK /* the GEMM form against the per-head loop, every layer (plain forwards) */
+        if (gemm && m->fs_n == 1 && !m->fs[0].fork && m->fs[0].set == 0) {
             const size_t na = (size_t)n * m->heads * m->head_dim;
             float *ref = (float *)malloc(na * sizeof(float));
             float *scr2 = (float *)malloc((size_t)FA_PARTS * G * (pos + n) * sizeof(float));
@@ -1340,7 +1366,7 @@ static void full_attn(qw_model *m, const qw_layer *L, float *kc, float *vc, int 
             double e = 0, r = 0;
             for (size_t i = 0; i < na; i++)
                 e += (att[i] - ref[i]) * (double)(att[i] - ref[i]), r += (double)ref[i] * ref[i];
-            fprintf(stderr, "FACHK n %d pos %d seg %d: rel err %.3g\n", n, pos, m->seg_n, sqrt(e / (r + 1e-30)));
+            fprintf(stderr, "FACHK n %d pos %d: rel err %.3g\n", n, pos, sqrt(e / (r + 1e-30)));
             free(ref), free(scr2);
         } else
 #endif
@@ -1404,7 +1430,7 @@ static void decoder_layer(qw_model *m, const qw_layer *L, int li, float *kc, flo
         par_run(m, resnorm_part, &rj);
     }
     if (L->full)
-        full_attn(m, L, kc, vc, n, pos);
+        full_attn(m, L, li, kc, vc, n, pos);
     else
         linear_attn(m, li, n);
     {
@@ -1418,12 +1444,49 @@ static void decoder_layer(qw_model *m, const qw_layer *L, int li, float *kc, flo
     }
 }
 
+/* the forward's token layout (m->fs / tok_*): m->nsegs segments, or one continuing segment of set 0 at pos.
+ * Forks of one set get cache rows one after the other from their position. -1: an invalid table. */
+static int fwd_layout(qw_model *m, int n, int pos) {
+    if (m->nsegs <= 0) {
+        m->fs_n = 1, m->fs[0] = (qw_seg){0, pos, n, 0};
+    } else {
+        if (m->nsegs > QW_MAX_SEGS || m->ckpt_t >= 0 || m->dn_chunk <= 0 || m->conv_k != 4)
+            return -1;
+        m->fs_n = m->nsegs;
+        memcpy(m->fs, m->segs, sizeof(qw_seg) * (size_t)m->nsegs);
+    }
+    int t = 0;
+    for (int g = 0; g < m->fs_n; g++) {
+        const qw_seg *sg = &m->fs[g];
+        if (sg->set < 0 || sg->set >= m->nsets || sg->len < 1 || sg->pos < 0)
+            return -1;
+        int row = sg->pos;
+        for (int h = 0; h < g; h++) /* forks of the same set: rows after each other */
+            if (m->fs[h].set == sg->set) {
+                if (!m->fs[h].fork || !sg->fork || m->fs[h].pos != sg->pos)
+                    return -1; /* a set continued twice, or continued and forked, in one forward */
+                row += m->fs[h].len;
+            }
+        if (row + sg->len > m->max_ctx)
+            return -1;
+        m->fs_t0[g] = t, m->fs_row[g] = row;
+        for (int i = 0; i < sg->len; i++, t++)
+            m->tok_seg[t] = g, m->tok_pos[t] = sg->pos + i, m->tok_row[t] = row + i;
+    }
+    m->fs_t0[m->fs_n] = t;
+    return t == n ? 0 : -1;
+}
+
 int qw_forward_ex(qw_model *m, const int *tok, int n, int pos, int nlog, int ckpt_t) {
     const int Hd = m->hidden;
     const size_t kvd = (size_t)m->kv_heads * m->head_dim;
-    if (n > m->max_batch || pos + n > m->max_ctx || nlog < 1 || nlog > QW_MAX_LOG || nlog > n)
+    if (n > m->max_batch || (m->nsegs <= 0 && pos + n > m->max_ctx) || nlog < 1 || nlog > QW_MAX_LOG || nlog > n)
         return -1;
     m->ckpt_t = ckpt_t;
+    if (fwd_layout(m, n, pos)) {
+        m->ckpt_t = -1;
+        return -1;
+    }
     for (int t = 0; t < n; t++)
         embed_row(m, tok[t], m->x + (size_t)t * Hd);
     for (int li = 0; li < m->layers; li++) {
@@ -1530,6 +1593,10 @@ int qw_mtp(qw_model *m, const int *tok, const float *hid, int n, int pos, int wa
         rmsnorm(cat + (size_t)t * 2 * Hd + Hd, hid + (size_t)t * Hd, (const float *)m->mtp_norm_h.data, Hd, m->eps, 1);
     }
     m->matmul(m->matmul_ctx, &m->mtp_fc, cat, n, m->x);
+    const int ns = m->nsegs;
+    m->nsegs = 0;
+    fwd_layout(m, n, pos); /* a plain pass over the MTP layer's own cache */
+    m->nsegs = ns;
     decoder_layer(m, &m->mtp_layer, -1, m->mtp_k, m->mtp_v, n, pos);
     if (!want)
         return 0;

@@ -31,6 +31,13 @@ int jev_score(qw_model *m, const jev_head *h, const int *tok, int n, float *scor
  * needs dn_chunk > 0). tok: the ns sequences back to back (each np + sl tokens). Returns 0, or -1 (unsupported:
  * score them one by one). */
 int jev_score_shared(qw_model *m, const jev_head *h, const int *tok, int ns, int np, int sl, float *score);
+/* Score nseq sequences (back to back in tok, lengths lens) packing several into each forward of up to the model's
+ * batch: consecutive candidates of equal length that share a prefix form a question whose prefix runs once and
+ * whose suffixes run as forks of it (any other sequence: a question of one); prompts of the next questions fill
+ * the rest of each forward, on a second state set (qw_enable_sets). *computed (optional): tokens the model ran,
+ * *forwards (optional): forwards made. Returns 0, or -1. */
+int jev_score_packed(qw_model *m, const jev_head *h, const int *tok, const int *lens, int nseq, float *score,
+                     long *computed, int *forwards);
 /* The longest prefix all ns sequences of length n (back to back in tok) share. */
 int jev_shared_prefix(const int *tok, int ns, int n);
 void jev_probs(const jev_head *h, float *scores, int n);

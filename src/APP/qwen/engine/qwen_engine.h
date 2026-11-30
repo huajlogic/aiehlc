@@ -19,6 +19,10 @@ extern "C" {
 #define QW_MAX_SEG 8 /* blob segments */
 
 #define QW_DN_CHUNK_MAX 64
+#define QW_MAX_SEGS 8
+typedef struct {
+    int set, pos, len, fork;
+} qw_seg;
 typedef float qw_state_t; /* the DeltaNet recurrent state (fp16 storage measured slower on the A78) */
 
 typedef struct {
@@ -67,7 +71,6 @@ typedef struct {
     /* speculative decoding: tokens after ckpt_t of a forward update the DeltaNet state into the other bank
      * (qw_commit makes it live, qw_rollback drops it); the conv state is checkpointed by copy */
     float *conv_ckpt;
-    float *conv_seg; /* one layer's conv state at a segmented forward's start [conv channels][conv_k - 1] */
     int ckpt_t;
     /* what the tokens after ckpt_t did to each DeltaNet layer, to keep only the first j of them
      * (qw_commit_partial): [la layer][QW_MAX_SPEC] x (k: key dims, kv: value dims, sig / keep: v heads, in: conv
@@ -87,9 +90,21 @@ typedef struct {
     int mtp_fill;    /* after an accepted draft, also enter the skipped (token, hidden) pair in the MTP's KV cache */
     int dn_chunk;    /* > 0: a forward without speculation runs the DeltaNet heads chunked (that many tokens per chunk,
                       * <= QW_DN_CHUNK_MAX; matmul-shaped, not bit-identical to the token recurrence); 0: recurrence */
-    int seg_n, seg_len; /* seg_n > 1: the forward's tokens are seg_n sequences of seg_len tokens, each continuing
-                         * the current state at the same position (shared-prefix candidates scored in one pass);
-                         * the state after such a forward is not meaningful. Needs dn_chunk > 0. */
+    /* nsegs > 0: the forward's tokens are these segments back to back (several sequences in one pass). A
+     * segment continues state set `set` at position `pos` (fork = 0: the set's state advances), or starts from it
+     * without changing it (fork = 1: candidates sharing the set's prefix; their K / V go to rows after it). A set
+     * is either continued by one segment or forked, never both, in one forward. Needs dn_chunk > 0 and no
+     * checkpoint; set 1 exists after qw_enable_sets. */
+    int nsegs;
+    qw_seg segs[QW_MAX_SEGS];
+    int nsets;
+    qw_state_t *la_state_x; /* set 1 (one bank) */
+    float *la_sigma_x, *conv_state_x, *kcache_x, *vcache_x;
+    /* internal, per forward: its segments (nsegs, or one continuing segment of set 0), their first token, the
+     * cache row of their first token; per token its segment, position and cache row */
+    int fs_n, fs_t0[QW_MAX_SEGS + 1], fs_row[QW_MAX_SEGS];
+    qw_seg fs[QW_MAX_SEGS];
+    int *tok_seg, *tok_pos, *tok_row;
     int no_lm;       /* skip lm_head in qw_forward_ex (decision models read only m->hid; saves its weight pass) */
     qw_matmul_fn matmul;
     void *matmul_ctx;
@@ -128,6 +143,10 @@ int qw_forward(qw_model *m, const int *tok, int n, int pos);
 /* The same with logits for the last nlog (<= QW_MAX_LOG) tokens (m->logits[i * vocab], oldest first), and the
  * recurrent state checkpointed after token ckpt_t (-1: none) for qw_rollback. */
 int qw_forward_ex(qw_model *m, const int *tok, int n, int pos, int nlog, int ckpt_t);
+/* A second state set (DeltaNet state, conv state, K / V cache) for segmented forwards; 0 on success. */
+int qw_enable_sets(qw_model *m);
+/* Reset one state set (0: as qw_reset does for the model's own). */
+void qw_reset_set(qw_model *m, int set);
 /* After a qw_forward_ex with ckpt_t >= 0: keep its tokens after ckpt_t (commit) or drop them (rollback). */
 void qw_commit(qw_model *m);
 void qw_rollback(qw_model *m);

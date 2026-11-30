@@ -135,6 +135,24 @@ int main(int argc, char **argv) {
         }
         printf("JEV X86 SHARED %zu candidate tokens in %.2f s, %.1f tok/s\n", nt2, now() - t0, nt2 / (now() - t0));
     }
+    if (getenv("JEV_PACKED")) { /* several questions per forward (jev_score_packed) */
+        float *ps = (float *)malloc(sizeof(float) * (size_t)cnt);
+        long comp = 0;
+        int nfw = 0;
+        const double t0 = now();
+        if (jev_score_packed(&m, head, toks, lens, cnt, ps, &comp, &nfw)) {
+            fprintf(stderr, "jev_score_packed failed\n");
+            return 1;
+        }
+        const double dt = now() - t0;
+        for (int i = 0; i < cnt; i++)
+            printf("packed seq %2d score %8.4f (one by one %8.4f, d %.4f)\n", i, ps[i], score[i],
+                   fabs(ps[i] - score[i]));
+        size_t nc = 0;
+        for (int i = 0; i < cnt; i++)
+            nc += (size_t)lens[i];
+        printf("JEV X86 PACKED %zu candidate tokens, %ld computed in %d forwards, %.2f s\n", nc, comp, nfw, dt);
+    }
     int same = 0, nq = cnt / 3;
     double maxp = 0;
     for (int q = 0; q < nq; q++) { /* the golden file's questions are 3-option choices */

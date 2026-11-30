@@ -551,9 +551,11 @@ conversion, power-of-two row scale) is GOLDEN PASS but fits only at M = 64. Wide
 on the board (open). Skills **plancopyslots**, **aie2psfp32epilogue**.
 End to end (2026-11-29, palmyra-22): **145 tok/s** one candidate at a time (y double-buffered so the 6 worker
 A78s' scatter overlaps the next launch, NEON x quantization in place, `__Runtime_plan_go_ahead`, chunked DeltaNet
-`qw_model.dn_chunk`, attention as NEON GEMM tiles), and **409 candidate tok/s** on all 12 golden sequences with
+`qw_model.dn_chunk`, attention as NEON GEMM tiles), and up to 440 candidate tok/s on all 12 golden sequences with
 `jev_score_shared`: a question's 3 candidates share all but their last 22 tokens, so the prompt runs once and the
-suffixes run as one segmented forward (`qw_model.seg_n / seg_len`; bit-identical to prefix + suffix forwards). A
+suffixes run as forks of it (`qw_model.segs {set, pos, len, fork}`; bit-identical to prefix + suffix forwards);
+`jev_score_packed` also packs several questions into each forward on a second state set (`qw_enable_sets`):
+**440 candidate tok/s**, 13 -> 10 forwards. A
 runtime fix on the way: `__Runtime_dma_bd_config_multidim_ooo` rewrote a gather BD whole when only its address
 moved (skill **planlaunchmmio**). The head score amplifies rounding (1e-7 per layer -> up to 0.4): check per layer
 (`QW_DN_CHUNK_CHECK`, `QW_FA_CHECK`, `QW_CONV_CHECK`, `JEV_PREP_CHECK`), not by the score.

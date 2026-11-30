@@ -153,3 +153,8 @@ activations resident in the MemTiles, every nonlinearity on the AIE, the A78 onl
   conv state restored per segment, DeltaNet heads on a per-segment copy of the state, attention rows
   [0, pos) + the segment's own, RoPE at pos + t % seg_len). x86: hidden state bit-identical (max diff 0) to running
   each candidate as prefix forward + suffix forward.
+- DeltaNet / attention on the AIE set aside (user decision 2026-11-29): the 4 x 32 GEMM uses 33 of 36 columns and
+  a DeltaNet kernel needs >= 64 cores, so they would share the array with a partition re-init per layer. Instead
+  `jev_score_packed`: segments as a table (`qw_model.segs {set, pos, len, fork}`, `fwd_layout`), a second state set
+  (`qw_enable_sets`), several questions per forward -- golden 12: 13 -> 10 forwards, **440 candidate tok/s**
+  (17.29 s), max |dprob| 5.2 pts vs MI210.

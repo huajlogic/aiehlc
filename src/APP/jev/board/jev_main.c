@@ -182,9 +182,9 @@ int main(void) {
     if (open_model(&m, &actx))
         return 1;
 #ifdef JEV_NSEQ
-    const int nseq = JEV_NSEQ;
+    int nseq = JEV_NSEQ;
 #else
-    const int nseq = (int)(sizeof jev_lens / sizeof jev_lens[0]);
+    int nseq = (int)(sizeof jev_lens / sizeof jev_lens[0]);
 #endif
     size_t off = 0, ntok = 0;
     const double t_all = now_s();
@@ -193,6 +193,24 @@ int main(void) {
 #define JEV_SHARED 1 /* a question's candidates share their prompt: run it once (jev_score_shared) */
 #endif
     size_t computed = 0; /* tokens the model actually ran (the shared prefix once per question) */
+#ifndef JEV_PACK
+#define JEV_PACK 1 /* several questions per forward (jev_score_packed) */
+#endif
+    if (JEV_PACK && JEV_SHARED) {
+        static float sc[64];
+        long comp = 0;
+        int nfw = 0;
+        if (nseq <= 64 && jev_score_packed(&m, &JEV_HEAD, jev_toks, jev_lens, nseq, sc, &comp, &nfw) == 0) {
+            for (int i = 0; i < nseq; i++)
+                printf("JEV S %d %d %.6f packed\r\n", i, jev_lens[i], sc[i]);
+            for (int i = 0; i < nseq; i++)
+                ntok += (size_t)jev_lens[i];
+            computed = (size_t)comp;
+            printf("JEV PACKED %d forwards\r\n", nfw);
+            nseq = 0; /* done */
+        } else
+            printf("JEV packed scoring unavailable, one question at a time\r\n");
+    }
     for (int i = 0; i < nseq;) {
         const int n = jev_lens[i];
         if (JEV_SHARED && i + 3 <= nseq && jev_lens[i + 1] == n && jev_lens[i + 2] == n) {
