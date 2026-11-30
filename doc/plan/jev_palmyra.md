@@ -158,3 +158,11 @@ activations resident in the MemTiles, every nonlinearity on the AIE, the A78 onl
   `jev_score_packed`: segments as a table (`qw_model.segs {set, pos, len, fork}`, `fwd_layout`), a second state set
   (`qw_enable_sets`), several questions per forward -- golden 12: 13 -> 10 forwards, **440 candidate tok/s**
   (17.29 s), max |dprob| 5.2 pts vs MI210.
+- Two streams (`-DJEV_STREAMS`, core 0 a launch server, 2 x (driver + 2 pool workers), `qw_model.part_base`):
+  24 sequences 35.79 s vs one stream packed 35.26 s -- no gain; the run is A78-bound (168 core-seconds on 6 cores
+  vs 7 + the launches). Kept, off by default. Remaining lever: A78 arithmetic or AIE columns for it.
+- NEON exp for the DeltaNet decay weights and the attention softmax: golden 12 packed 17.09 s, 445 candidate tok/s.
+- Gram matrices lower triangle only (dnc_gemm_l): 16.88 s, 451 candidate tok/s, scores bit-identical.
+- Tried: scatter by work stealing (the launching core joins after its launch): 1 column per take 422, 4 columns 446 vs 451 tok/s -- the extra core competes for the same memory; reverted.
+- a / b projection as 4 x 4 NEON tiles over token parts: ab 0.78 -> 0.36 s, 16.38 s, 464 candidate tok/s.
+- Option A measured: prefill self-test on 4 x 16 = 1.49 ms vs 0.80 ms on 4 x 32 (compute-bound), +2.9 s over the golden run's 4,160 launches -- more than attention (the only op that fits 64 cores) could save. Not pursued.

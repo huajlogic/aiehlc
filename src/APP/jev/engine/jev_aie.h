@@ -25,6 +25,12 @@ extern "C" {
 #define JA_XLOG ((size_t)JA_G * 4 * 2 * JA_TB * JA_XCB) /* the logical x tensor of one launch */
 #define JA_YB ((size_t)JA_ROWS * JA_MT * 4)
 
+struct ja_scat { /* one launch's y, to be scattered into the matmul's output */
+    const float *ybuf;
+    float *y;
+    int R, l, s, t0, nt;
+};
+
 typedef void (*ja_launch_fn)(int8_t *w, int8_t *x, int8_t *y);
 
 typedef struct {
@@ -47,6 +53,7 @@ typedef struct {
      * side is done, instead of before it (started before, the workers' memory traffic slows the config writes) */
     void (*prewait)(void (*fn)(void *), void *ctx);
     int posted; /* the hook ran */
+    struct ja_scat pend; /* the pending scatter: read by the workers while the caller launches */
     /* set by jev_aie_init when put_x is the identity (the plan streams x in its logical order): the tokens are
      * quantized straight into xbuf, no put_x copy; nor a memset -- a token row past n keeps an old (finite) value
      * whose y rows are never read */

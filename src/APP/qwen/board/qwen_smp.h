@@ -25,6 +25,12 @@ void qw_smp_run(qw_part_fn fn, void *ctx);
  * working (e.g. drives an AIE launch) until qw_smp_join(). One job in flight at a time; 0 workers: runs here. */
 void qw_smp_post(qw_part_fn fn, void *ctx);
 void qw_smp_join(void);
+/* A subset of the workers, for callers running at the same time on different cores (each owns its workers):
+ * run_on: fn(ctx, p, nw + 1) with part 0 on the caller and parts 1 .. nw on workers w0 .. w0 + nw - 1, returns
+ * when all are done; post_on / join_on: fn(ctx, 0, 1) on worker w alone, started and waited for separately. */
+void qw_smp_run_on(int w0, int nw, qw_part_fn fn, void *ctx);
+void qw_smp_post_on(int w, qw_part_fn fn, void *ctx);
+void qw_smp_join_on(int w);
 
 #ifdef __cplusplus
 }

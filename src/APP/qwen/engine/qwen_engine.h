@@ -105,6 +105,11 @@ typedef struct {
     int fs_n, fs_t0[QW_MAX_SEGS + 1], fs_row[QW_MAX_SEGS];
     qw_seg fs[QW_MAX_SEGS];
     int *tok_seg, *tok_pos, *tok_row;
+    /* part_base: this model's first index into the engine's per-part scratch (QW_PART_SETS sets of 8): two models
+     * running forwards at the same time on different cores use disjoint scratch (0 and 8) */
+    int part_base;
+    float *fa_cs, *fa_sn, *fa_scr; /* full attention: RoPE angles, per-part scores (allocated at open) */
+    size_t fa_scap;
     int no_lm;       /* skip lm_head in qw_forward_ex (decision models read only m->hid; saves its weight pass) */
     qw_matmul_fn matmul;
     void *matmul_ctx;

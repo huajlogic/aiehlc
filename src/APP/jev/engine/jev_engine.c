@@ -45,8 +45,9 @@ int jev_score_shared(qw_model *m, const jev_head *h, const int *tok, int ns, int
     for (int i = 0; i < np; i += B) /* the shared prefix, once */
         if (qw_forward_ex(m, tok + i, np - i < B ? np - i : B, i, 1, -1))
             return -1;
-    static int suf[4096];
-    if (ns * sl > (int)(sizeof suf / sizeof suf[0]))
+    static int sufs[2][4096]; /* per model running at the same time (part_base 0 / 8) */
+    int *suf = sufs[(m->part_base / 8) & 1];
+    if (ns * sl > 4096)
         return -1;
     for (int j = 0; j < ns; j++)
         for (int i = 0; i < sl; i++)
@@ -68,7 +69,7 @@ int jev_score_shared(qw_model *m, const jev_head *h, const int *tok, int ns, int
     return 0; /* the segmented forward left no usable state: the next score resets it */
 }
 
-#define JEV_MAXQ 256
+#define JEV_MAXQ 64
 int jev_score_packed(qw_model *m, const jev_head *h, const int *tok, const int *lens, int nseq, float *score,
                      long *computed, int *forwards) {
     struct q {                                      /* a question: ns candidates of length n sharing np tokens */
@@ -99,8 +100,9 @@ int jev_score_packed(qw_model *m, const jev_head *h, const int *tok, const int *
     const int B = m->max_batch, NSET = 2;
     int set_busy[2] = {0, 0}, nfw = 0;
     long comp = 0;
-    static int buf[4096];
-    if (B > (int)(sizeof buf / sizeof buf[0]))
+    static int bufs[2][4096]; /* per model running at the same time (part_base 0 / 8) */
+    int *buf = bufs[(m->part_base / 8) & 1];
+    if (B > 4096)
         return -1;
     for (;;) {
         int budget = B, nt = 0, ng = 0, fork_q[QW_MAX_SEGS], nfork = 0;

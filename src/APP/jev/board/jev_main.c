@@ -73,6 +73,10 @@ static const uintptr_t qw_segs[] = {QW_SEGS};
 #ifdef JEV_PREFILL
 static ja_ctx p; /* the prefill matmul's context */
 #endif
+/* the workload: jev_prompts.h, or JEV_REPEAT copies of it (a larger set of questions for the stream mode) */
+static const int *g_lens = jev_lens, *g_toks = jev_toks;
+#ifdef JEV_PREFILL
+#endif
 static double now_s(void) {
     XTime t;
     XTime_GetTime(&t);
@@ -176,6 +180,175 @@ static int open_model(qw_model *m, qa_ctx *actx) {
     return 0;
 }
 
+#if defined(JEV_PREFILL) && defined(JEV_STREAMS) && QW_WORKERS >= 6
+/* Two streams: two independent groups of questions, each a model of its own (shared weights) driven by a worker
+ * core with two more workers as its pool, while core 0 only serves the AIE launches both streams request. One
+ * stream's A78 work (DeltaNet, attention, ...) then overlaps the other's launches. */
+struct jev_req {
+    volatile int pending, done;
+    int8_t *w, *x, *y;
+};
+static struct jev_req s_req[2];
+static volatile int s_running[2];
+static void remote_launch(int s, int8_t *w, int8_t *x, int8_t *y) {
+    struct jev_req *r = &s_req[s];
+    r->w = w, r->x = x, r->y = y, r->done = 0;
+    __asm__ volatile("dmb ish" ::: "memory");
+    r->pending = 1;
+    while (!r->done)
+        __asm__ volatile("yield");
+    __asm__ volatile("dmb ish" ::: "memory");
+}
+static void launch_s0(int8_t *w, int8_t *x, int8_t *y) { remote_launch(0, w, x, y); }
+static void launch_s1(int8_t *w, int8_t *x, int8_t *y) { remote_launch(1, w, x, y); }
+static void par_s0(void (*fn)(void *, int, int), void *ctx) { qw_smp_run_on(1, 2, fn, ctx); } /* driver: worker 0 */
+static void par_s1(void (*fn)(void *, int, int), void *ctx) { qw_smp_run_on(4, 2, fn, ctx); } /* driver: worker 3 */
+
+struct jev_stream {
+    qw_model *m;
+    const int *tok, *lens;
+    int nseq, rc, nfw;
+    float *score;
+    long comp;
+};
+static void stream_job(void *c, int part, int nparts) {
+    (void)part, (void)nparts;
+    struct jev_stream *S = (struct jev_stream *)c;
+    S->rc = jev_score_packed(S->m, &JEV_HEAD, S->tok, S->lens, S->nseq, S->score, &S->comp, &S->nfw);
+    __asm__ volatile("dmb ish" ::: "memory");
+    s_running[S->m->part_base / 8] = 0;
+}
+
+/* split the questions (triples of equal length, else single sequences) over two streams, balancing the tokens the
+ * model will run; returns 0 and prints the scores, -1 to fall back */
+static ja_ctx s_pc[2];
+static int run_streams(qw_model *m0, int nseq, size_t *ntok, size_t *computed) {
+    static qw_model m1;
+    qw_model *ms[2] = {m0, &m1};
+    {
+        const uint8_t *blob = (const uint8_t *)qw_segs[0];
+        const void *segv[QW_NSEG];
+        char err[160];
+        for (int i = 0; i < QW_NSEG; i++)
+            segv[i] = (const void *)qw_segs[i];
+        if (qw_open_seg(&m1, segv, QW_NSEG, QW_CTX, QW_BATCH, err, sizeof err)) {
+            printf("JEV streams: second model: %s\r\n", err);
+            return -1;
+        }
+        (void)blob;
+    }
+    for (int s = 0; s < 2; s++) {
+        ja_ctx *a = &s_pc[s];
+        *a = p; /* launch geometry, put_x, timers */
+        a->launch = s ? launch_s1 : launch_s0;
+        a->xlog = (int8_t *)aligned_alloc(64, JA_XLOG);
+        a->xbuf = (int8_t *)aligned_alloc(16384, (jev_prefill_x_bytes() + 16383) & ~16383L);
+        a->ybuf = (float *)aligned_alloc(64, JA_YB);
+        a->ybuf2 = NULL, a->post = NULL, a->join = NULL, a->prewait = NULL; /* scatter after each launch */
+        a->par = s ? par_s1 : par_s0;
+        a->launches = 0, a->aie_s = a->cpu_s = a->prep_s = a->putx_s = a->scat_s = 0;
+        __Runtime_buffer_device_only(a->xbuf, jev_prefill_x_bytes());
+        __Runtime_buffer_device_only(a->ybuf, JA_YB);
+        jev_aie_init(a, jev_prefill_x_bytes());
+        qw_model *mm = ms[s];
+        mm->matmul = jev_matmul_aie, mm->matmul_ctx = a;
+        mm->par = s ? par_s1 : par_s0, mm->now = now_s, mm->dn_chunk = JEV_DN_CHUNK, mm->part_base = 8 * s;
+        if (qw_enable_sets(mm)) {
+            printf("JEV streams: no memory for the state sets\r\n");
+            return -1;
+        }
+    }
+    /* questions -> streams, greedily by the tokens they run (prompt once + the candidates' suffixes) */
+    static int qfirst[64], qn[64], qstream[64];
+    static size_t qcost[64];
+    int nq = 0;
+    size_t off = 0, load[2] = {0, 0};
+    for (int i = 0; i < nseq && nq < 64;) {
+        const int n = g_lens[i];
+        int ns = 1;
+        if (i + 3 <= nseq && g_lens[i + 1] == n && g_lens[i + 2] == n && jev_shared_prefix(g_toks + off, 3, n) > 0)
+            ns = 3;
+        const int np = ns > 1 ? jev_shared_prefix(g_toks + off, 3, n) : n - 1;
+        qfirst[nq] = i, qn[nq] = ns, qcost[nq] = (size_t)np + (size_t)ns * (n - np), qstream[nq] = -1, nq++;
+        off += (size_t)ns * n, i += ns;
+    }
+    for (int k = 0; k < nq; k++) { /* largest first, each to the lighter stream (LPT) */
+        int b = -1;
+        for (int q = 0; q < nq; q++)
+            if (qstream[q] < 0 && (b < 0 || qcost[q] > qcost[b]))
+                b = q;
+        qstream[b] = load[1] < load[0];
+        load[qstream[b]] += qcost[b];
+    }
+    static struct jev_stream st[2];
+    static float scs[2][64];
+    static int map[2][64]; /* stream sequence -> golden index */
+    for (int s = 0; s < 2; s++) {
+        size_t tl = 0;
+        int ns = 0;
+        for (int q = 0; q < nq; q++)
+            if (qstream[q] == s)
+                for (int k = 0; k < qn[q]; k++)
+                    tl += (size_t)g_lens[qfirst[q] + k];
+        int *tok = (int *)malloc(sizeof(int) * (tl + 1)), *lens = (int *)malloc(sizeof(int) * 64);
+        size_t o = 0;
+        for (int q = 0; q < nq; q++) {
+            if (qstream[q] != s)
+                continue;
+            size_t go = 0;
+            for (int i = 0; i < qfirst[q]; i++)
+                go += (size_t)g_lens[i];
+            for (int k = 0; k < qn[q]; k++) {
+                const int g = qfirst[q] + k;
+                memcpy(tok + o, g_toks + go, sizeof(int) * (size_t)g_lens[g]);
+                o += (size_t)g_lens[g], go += (size_t)g_lens[g];
+                lens[ns] = g_lens[g], map[s][ns] = g, ns++;
+            }
+        }
+        st[s].m = ms[s], st[s].tok = tok, st[s].lens = lens, st[s].nseq = ns, st[s].score = scs[s], st[s].rc = -1;
+        printf("JEV stream %d: %d sequences, %zu tokens to run\r\n", s, ns, load[s]);
+    }
+    __asm__ volatile("dmb ish" ::: "memory");
+    s_running[0] = st[0].nseq > 0, s_running[1] = st[1].nseq > 0;
+    if (st[0].nseq)
+        qw_smp_post_on(0, stream_job, &st[0]);
+    if (st[1].nseq)
+        qw_smp_post_on(3, stream_job, &st[1]);
+    double busy = 0;
+    while (s_running[0] || s_running[1]) /* core 0: the launch server */
+        for (int s = 0; s < 2; s++)
+            if (s_req[s].pending) {
+                s_req[s].pending = 0;
+                __asm__ volatile("dmb ish" ::: "memory");
+                const double t0 = now_s();
+                jev_prefill_launch(s_req[s].w, s_req[s].x, s_req[s].y);
+                busy += now_s() - t0;
+                __asm__ volatile("dmb ish" ::: "memory");
+                s_req[s].done = 1;
+            }
+    if (st[0].nseq)
+        qw_smp_join_on(0);
+    if (st[1].nseq)
+        qw_smp_join_on(3);
+    static float sc[64];
+    for (int s = 0; s < 2; s++) {
+        if (st[s].nseq && st[s].rc) {
+            printf("JEV stream %d failed\r\n", s);
+            return -2;
+        }
+        for (int i = 0; i < st[s].nseq; i++)
+            sc[map[s][i]] = scs[s][i];
+        *computed += (size_t)st[s].comp;
+        printf("JEV stream %d: %d forwards, %ld launches, %.3f s in launches (incl. waiting for the other stream)\r\n",
+               s, st[s].nfw, s_pc[s].launches, s_pc[s].aie_s);
+    }
+    for (int i = 0; i < nseq; i++)
+        printf("JEV S %d %d %.6f streamed\r\n", i, g_lens[i], sc[i]), *ntok += (size_t)g_lens[i];
+    printf("JEV STREAMS core 0 busy launching %.3f s\r\n", busy);
+    return 0;
+}
+#endif
+
 int main(void) {
     static qw_model m;
     static qa_ctx actx;
@@ -185,6 +358,21 @@ int main(void) {
     int nseq = JEV_NSEQ;
 #else
     int nseq = (int)(sizeof jev_lens / sizeof jev_lens[0]);
+#endif
+#ifdef JEV_REPEAT
+    {
+        size_t tt = 0;
+        for (int i = 0; i < nseq; i++)
+            tt += (size_t)jev_lens[i];
+        int *l = (int *)malloc(sizeof(int) * (size_t)nseq * JEV_REPEAT),
+            *t = (int *)malloc(sizeof(int) * tt * JEV_REPEAT);
+        for (int r = 0; r < JEV_REPEAT; r++) {
+            memcpy(l + (size_t)r * nseq, jev_lens, sizeof(int) * (size_t)nseq);
+            memcpy(t + (size_t)r * tt, jev_toks, sizeof(int) * tt);
+        }
+        g_lens = l, g_toks = t, nseq *= JEV_REPEAT;
+        printf("JEV workload: %d copies of the golden set, %d sequences\r\n", JEV_REPEAT, nseq);
+    }
 #endif
     size_t off = 0, ntok = 0;
     const double t_all = now_s();
@@ -196,15 +384,24 @@ int main(void) {
 #ifndef JEV_PACK
 #define JEV_PACK 1 /* several questions per forward (jev_score_packed) */
 #endif
-    if (JEV_PACK && JEV_SHARED) {
+#if defined(JEV_PREFILL) && defined(JEV_STREAMS) && QW_WORKERS >= 6
+    if (nseq > 0 && nseq <= 64) {
+        const int rc = run_streams(&m, nseq, &ntok, &computed);
+        if (rc == 0)
+            nseq = 0;
+        else if (rc == -2)
+            return 1;
+    }
+#endif
+    if (JEV_PACK && JEV_SHARED && nseq > 0) {
         static float sc[64];
         long comp = 0;
         int nfw = 0;
-        if (nseq <= 64 && jev_score_packed(&m, &JEV_HEAD, jev_toks, jev_lens, nseq, sc, &comp, &nfw) == 0) {
+        if (nseq <= 64 && jev_score_packed(&m, &JEV_HEAD, g_toks, g_lens, nseq, sc, &comp, &nfw) == 0) {
             for (int i = 0; i < nseq; i++)
-                printf("JEV S %d %d %.6f packed\r\n", i, jev_lens[i], sc[i]);
+                printf("JEV S %d %d %.6f packed\r\n", i, g_lens[i], sc[i]);
             for (int i = 0; i < nseq; i++)
-                ntok += (size_t)jev_lens[i];
+                ntok += (size_t)g_lens[i];
             computed = (size_t)comp;
             printf("JEV PACKED %d forwards\r\n", nfw);
             nseq = 0; /* done */
@@ -212,12 +409,12 @@ int main(void) {
             printf("JEV packed scoring unavailable, one question at a time\r\n");
     }
     for (int i = 0; i < nseq;) {
-        const int n = jev_lens[i];
-        if (JEV_SHARED && i + 3 <= nseq && jev_lens[i + 1] == n && jev_lens[i + 2] == n) {
+        const int n = g_lens[i];
+        if (JEV_SHARED && i + 3 <= nseq && g_lens[i + 1] == n && g_lens[i + 2] == n) {
             float s3[3];
             const double t0 = now_s();
-            const int np = jev_shared_prefix(jev_toks + off, 3, n);
-            const int rc = np > 0 && np < n ? jev_score_shared(&m, &JEV_HEAD, jev_toks + off, 3, np, n - np, s3) : -1;
+            const int np = jev_shared_prefix(g_toks + off, 3, n);
+            const int rc = np > 0 && np < n ? jev_score_shared(&m, &JEV_HEAD, g_toks + off, 3, np, n - np, s3) : -1;
             if (rc == 0) {
                 const double dt = now_s() - t0;
                 for (int k = 0; k < 3; k++)
@@ -228,7 +425,7 @@ int main(void) {
         }
         float s = NAN;
         const double t0 = now_s();
-        const int rc = jev_score(&m, &JEV_HEAD, jev_toks + off, n, &s);
+        const int rc = jev_score(&m, &JEV_HEAD, g_toks + off, n, &s);
         printf("JEV S %d %d %.6f %.3f%s\r\n", i, n, s, now_s() - t0, rc ? " FAIL" : "");
         off += (size_t)n, ntok += (size_t)n, computed += (size_t)n, i++;
     }

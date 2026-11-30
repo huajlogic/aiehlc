@@ -266,3 +266,30 @@ void qw_smp_join(void) {
         wait_done(w, 0);
     s_posted = 0;
 }
+
+void qw_smp_run_on(int w0, int nw, qw_part_fn fn, void *ctx) {
+    if (w0 < 0 || nw < 0 || w0 + nw > s_workers)
+        nw = 0;
+    struct qs_job j = {fn, ctx, 0};
+    __asm__ volatile("mrs %0, fpcr" : "=r"(j.fpcr));
+    for (int i = 0; i < nw; i++)
+        post(w0 + i, tramp, &j, i + 1, nw + 1);
+    fn(ctx, 0, nw + 1);
+    for (int i = 0; i < nw; i++)
+        wait_done(w0 + i, 0);
+}
+
+static struct qs_job s_on_job[QW_SMP_MAX];
+void qw_smp_post_on(int w, qw_part_fn fn, void *ctx) {
+    if (w < 0 || w >= s_workers) {
+        fn(ctx, 0, 1);
+        return;
+    }
+    s_on_job[w].fn = fn, s_on_job[w].ctx = ctx;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(s_on_job[w].fpcr));
+    post(w, tramp, &s_on_job[w], 0, 1);
+}
+void qw_smp_join_on(int w) {
+    if (w >= 0 && w < s_workers)
+        wait_done(w, 0);
+}

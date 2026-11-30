@@ -555,7 +555,8 @@ A78s' scatter overlaps the next launch, NEON x quantization in place, `__Runtime
 `jev_score_shared`: a question's 3 candidates share all but their last 22 tokens, so the prompt runs once and the
 suffixes run as forks of it (`qw_model.segs {set, pos, len, fork}`; bit-identical to prefix + suffix forwards);
 `jev_score_packed` also packs several questions into each forward on a second state set (`qw_enable_sets`):
-**440 candidate tok/s**, 13 -> 10 forwards. A
+**440 candidate tok/s**, 13 -> 10 forwards; with NEON exp, lower-triangle Gram and tiled a / b **464**. Measured
+and not kept: two streams (A78-bound, `-DJEV_STREAMS`), splitting the array (GEMM on 4 x 16 is 1.49 vs 0.80 ms). A
 runtime fix on the way: `__Runtime_dma_bd_config_multidim_ooo` rewrote a gather BD whole when only its address
 moved (skill **planlaunchmmio**). The head score amplifies rounding (1e-7 per layer -> up to 0.4): check per layer
 (`QW_DN_CHUNK_CHECK`, `QW_FA_CHECK`, `QW_CONV_CHECK`, `JEV_PREP_CHECK`), not by the score.

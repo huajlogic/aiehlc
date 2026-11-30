@@ -97,13 +97,8 @@ static void prep_part(void *c, int part, int nparts) {
 /* y of one launch into the matmul's output, mesh columns [part share) of it: their row blocks (8 per column) sit in
  * one contiguous range of ybuf (row ((rb / U) MR + group) U + rb % U), which the part invalidates itself -- a worker
  * core must drop its own stale lines (doc/plan/qwen_palmyra.md 2026-11-27), not rely on the launching core's */
-struct scat_job {
-    const float *ybuf;
-    float *y;
-    int R, l, s, t0, nt;
-};
 static void scat_part(void *c, int part, int nparts) {
-    const struct scat_job *j = (const struct scat_job *)c;
+    const struct ja_scat *j = (const struct ja_scat *)c;
     const int ncol = JA_ROWS / 16 / JA_U, c0 = ncol * part / nparts, c1 = ncol * (part + 1) / nparts;
     if (c1 <= c0)
         return;
@@ -152,17 +147,16 @@ void jev_aie_init(ja_ctx *a, long x_bytes) {
     qw_dcache_flush((intptr_t)a->xbuf, x_bytes);
 }
 
-static struct scat_job pend; /* the pending scatter; static: the workers read it while this core launches */
 static void ja_post_pending(void *c) {
     ja_ctx *a = (ja_ctx *)c;
-    a->post(scat_part, &pend);
+    a->post(scat_part, &a->pend);
     a->posted = 1;
 }
 
 static double ja_now(const ja_ctx *a) { return a->now ? a->now() : 0; }
 
 /* the pending scatter (one launch's y, still to be added into the output) */
-static void scat_flush(ja_ctx *a, struct scat_job *pend, int *have) {
+static void scat_flush(ja_ctx *a, struct ja_scat *pend, int *have) {
     if (!*have)
         return;
     const double t = ja_now(a);
@@ -213,7 +207,7 @@ void jev_matmul_aie(void *ctx, const qw_mat *w, const float *x, int n, float *y)
                 if (have && a->prewait) /* the previous launch's scatter, posted once this launch only waits */
                     a->prewait(ja_post_pending, a);
                 else if (have) /* ... or before the launch */
-                    a->post(scat_part, &pend), a->posted = 1;
+                    a->post(scat_part, &a->pend), a->posted = 1;
                 const double t1 = ja_now(a);
                 a->launch((int8_t *)(w->data + (size_t)(s * L + l) * a->img_stride), a->xbuf, (int8_t *)yb);
                 a->launches++;
@@ -221,7 +215,7 @@ void jev_matmul_aie(void *ctx, const qw_mat *w, const float *x, int n, float *y)
                 a->aie_s += t2 - t1;
                 if (have && !a->posted) { /* the hook never ran (no wait in the launch): scatter here */
                     a->prewait(NULL, NULL);
-                    a->post(scat_part, &pend), a->posted = 1;
+                    a->post(scat_part, &a->pend), a->posted = 1;
                 }
                 if (have) {
                     a->join();
@@ -229,14 +223,14 @@ void jev_matmul_aie(void *ctx, const qw_mat *w, const float *x, int n, float *y)
                     a->scat_s += t3 - t2, a->cpu_s += t3 - t2;
                     have = 0;
                 }
-                struct scat_job sj = {yb, y, R, l, s, t0, nt};
-                pend = sj, have = 1;
+                struct ja_scat sj = {yb, y, R, l, s, t0, nt};
+                a->pend = sj, have = 1;
                 if (pipe)
                     yi ^= 1;
                 else
-                    scat_flush(a, &pend, &have);
+                    scat_flush(a, &a->pend, &have);
             }
         }
     }
-    scat_flush(a, &pend, &have);
+    scat_flush(a, &a->pend, &have);
 }
