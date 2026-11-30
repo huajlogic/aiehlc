@@ -432,6 +432,10 @@ void __Runtime_wait_event(XAie_DevInst *dev, struct_event ev);
 void __Runtime_plan_setup(int bd_once, int persistent_go_lock);
 /* launches a persistent plan prepares at once (go locks, tile channel starts); 1 = each launch on its own */
 void __Runtime_plan_ahead(int launches);
+/* the go locks alone ahead (0: as __Runtime_plan_ahead); channel starts stay per launch */
+void __Runtime_plan_go_ahead(int launches);
+/* one-shot hook run at the next launch's first wait_io (the host side of that launch is done) */
+void __Runtime_set_prewait_hook(void (*fn)(void *), void *ctx);
 int __Runtime_plan_first(void);
 void __Runtime_tile_bd_config(XAie_DevInst *dev, XAie_LocType t, int bd, int addr, int len, int nd, int s0, int w0,
                               int s1, int w1, int s2, int w2, int iter_step, int iter_wrap, int acq, int acqv, int rel,

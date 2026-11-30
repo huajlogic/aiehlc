@@ -214,6 +214,7 @@ int qw_open_seg(qw_model *m, const void *const *segs, int nseg, int max_ctx, int
     m->hid = (float *)calloc((size_t)max_batch * m->hidden, sizeof(float));
     m->hid_pre = (float *)calloc((size_t)max_batch * m->hidden, sizeof(float));
     m->conv_ckpt = (float *)calloc((size_t)m->n_la * convc * (m->conv_k - 1), sizeof(float));
+    m->conv_seg = (float *)calloc((size_t)convc * (m->conv_k - 1), sizeof(float));
     m->ckpt_t = -1;
     {
         const size_t rs = (size_t)m->n_la * QW_MAX_SPEC, keyd = (size_t)m->la_kh * m->la_kd;
@@ -254,8 +255,8 @@ int qw_open_seg(qw_model *m, const void *const *segs, int nseg, int max_ctx, int
 void qw_close(qw_model *m) {
     free(m->layer), free(m->slot), free(m->kcache), free(m->vcache), free(m->la_state), free(m->conv_state);
     free(m->x), free(m->xn), free(m->buf0), free(m->buf1), free(m->buf2), free(m->logits);
-    free(m->hid), free(m->hid_pre), free(m->la_cur), free(m->la_sigma), free(m->conv_ckpt), free(m->mtp_k),
-        free(m->mtp_v), free(m->mlogits);
+    free(m->hid), free(m->hid_pre), free(m->la_cur), free(m->la_sigma), free(m->conv_ckpt), free(m->conv_seg),
+        free(m->mtp_k), free(m->mtp_v), free(m->mlogits);
     free(m->rec_k), free(m->rec_kv), free(m->rec_sig), free(m->rec_keep), free(m->rec_in);
     free(m->dn_conv), free(m->dn_q), free(m->dn_k);
     memset(m, 0, sizeof *m);
@@ -482,6 +483,17 @@ static void silu_part(void *c, int part, int nparts) { /* multiples of 4: the sa
     silu_vec(j->y + a, j->x + a, j->m ? j->m + a : NULL, b - a);
 }
 
+struct silu_rows_job { /* h[t] = silu(gate[t]) * up[t] for n tokens, gu rows [gate F][up F] */
+    float *h;
+    const float *gu;
+    int n, F;
+};
+static void silu_rows_part(void *c, int part, int nparts) {
+    const struct silu_rows_job *j = (const struct silu_rows_job *)c;
+    for (int t = j->n * part / nparts; t < j->n * (part + 1) / nparts; t++)
+        silu_vec(j->h + (size_t)t * j->F, j->gu + (size_t)t * 2 * j->F, j->gu + (size_t)t * 2 * j->F + j->F, j->F);
+}
+
 void qw_matmul_cpu(void *ctx, const qw_mat *w, const float *x, int n, float *y) {
     (void)ctx;
     const int K = w->cols, G = K / QW_G;
@@ -607,6 +619,47 @@ struct dnc_job {
 
 /* DeltaNet phase 1 for a range of conv channels (a multiple of 4, so the SiLU lanes are a serial pass's): the
  * causal conv1d over [state, x] for every token, the state shifted, the checkpoint taken after token ckpt_t */
+/* dn_conv_part without a checkpoint, K = 4, over channels [c0, c1): weights and history transposed to
+ * [tap][channel] so each token is a few vector multiply-adds across the channels (the per-channel loop with a
+ * 3-float state was scalar); the same sum order as the scalar loop. History as a ring of 3 rows. */
+#define DNV_PARTS 8
+#define DNV_MAX 8192
+static float dnv_w[DNV_PARTS][4][DNV_MAX], dnv_h[DNV_PARTS][3][DNV_MAX];
+static void dn_conv_vec(qw_model *m, const struct dnc_job *J, int c0, int c1, float *cs, const float *cw, int sl,
+                        int wq, int convc, int part) {
+    const int R = c1 - c0;
+    float(*w)[DNV_MAX] = dnv_w[part], (*hs)[DNV_MAX] = dnv_h[part];
+    for (int c = 0; c < R; c++)
+        for (int j = 0; j < 4; j++)
+            w[j][c] = cw[(size_t)(c0 + c) * 4 + j];
+    int r = 0; /* history row of tap j: hs[(r + j) % 3] */
+    const float *base = cs + (size_t)c0 * 3;
+    for (int t = 0; t < J->n; t++) {
+        if (t == 0 || (sl && t % sl == 0)) { /* (re)load the history: the state, or the segment's start state */
+            const float *src = t == 0 ? base : m->conv_seg + (size_t)c0 * 3;
+            for (int c = 0; c < R; c++)
+                hs[0][c] = src[c * 3], hs[1][c] = src[c * 3 + 1], hs[2][c] = src[c * 3 + 2];
+            r = 0;
+        }
+        const float *in = J->qkvz + (size_t)t * wq + c0;
+        float *conv = m->dn_conv + (size_t)t * convc + c0;
+        const float *h0 = hs[r], *h1 = hs[(r + 1) % 3], *h2 = hs[(r + 2) % 3];
+        for (int c = 0; c < R; c++) {
+            float acc = w[3][c] * in[c];
+            acc += w[0][c] * h0[c];
+            acc += w[1][c] * h1[c];
+            acc += w[2][c] * h2[c];
+            conv[c] = acc;
+        }
+        memcpy(hs[r], in, sizeof(float) * R); /* the oldest row takes this token */
+        r = (r + 1) % 3;
+        silu_vec(conv, conv, NULL, R);
+    }
+    for (int c = 0; c < R; c++) /* the state after the last token */
+        cs[(size_t)(c0 + c) * 3] = hs[r][c], cs[(size_t)(c0 + c) * 3 + 1] = hs[(r + 1) % 3][c],
+                              cs[(size_t)(c0 + c) * 3 + 2] = hs[(r + 2) % 3][c];
+}
+
 static void dn_conv_part(void *c, int part, int nparts) {
     const struct dnc_job *J = (const struct dnc_job *)c;
     qw_model *m = J->m;
@@ -617,7 +670,47 @@ static void dn_conv_part(void *c, int part, int nparts) {
               c1 = part + 1 == nparts ? convc : q4 * (part + 1) / nparts * 4;
     float *cs = m->conv_state + (size_t)m->slot[J->li] * convc * (K - 1);
     const float *cw = (const float *)L->conv.data;
+    const int sl = m->seg_n > 1 ? m->seg_len : 0;
+    if (sl) /* the conv state every segment starts from */
+        memcpy(m->conv_seg + (size_t)c0 * (K - 1), cs + (size_t)c0 * (K - 1),
+               sizeof(float) * (size_t)(c1 - c0) * (K - 1));
+    if (K == 4 && m->ckpt_t < 0 && part < DNV_PARTS && c1 - c0 <= DNV_MAX) {
+#ifdef QW_CONV_CHECK /* serial x86 check: the vector form against the scalar loop below */
+        float *s0 = (float *)malloc(sizeof(float) * (size_t)(c1 - c0) * 3);
+        memcpy(s0, cs + (size_t)c0 * 3, sizeof(float) * (size_t)(c1 - c0) * 3);
+        dn_conv_vec(m, J, c0, c1, cs, cw, sl, wq, convc, part);
+        float *v = (float *)malloc(sizeof(float) * (size_t)J->n * (c1 - c0));
+        for (int t = 0; t < J->n; t++)
+            memcpy(v + (size_t)t * (c1 - c0), m->dn_conv + (size_t)t * convc + c0, sizeof(float) * (c1 - c0));
+        memcpy(cs + (size_t)c0 * 3, s0, sizeof(float) * (size_t)(c1 - c0) * 3);
+        free(s0);
+        static double emax;
+        for (int t = 0; t < J->n; t++) {
+            if (sl && t > 0 && t % sl == 0)
+                memcpy(cs + (size_t)c0 * 3, m->conv_seg + (size_t)c0 * 3, sizeof(float) * (size_t)(c1 - c0) * 3);
+            const float *in = J->qkvz + (size_t)t * wq;
+            for (int ch = c0; ch < c1; ch++) {
+                float *st = cs + (size_t)ch * 3, acc = cw[ch * 4 + 3] * in[ch];
+                for (int j = 0; j < 3; j++)
+                    acc += cw[ch * 4 + j] * st[j];
+                st[0] = st[1], st[1] = st[2], st[2] = in[ch];
+                float o;
+                silu_vec(&o, &acc, NULL, 1);
+                const double e = fabs(o - v[(size_t)t * (c1 - c0) + ch - c0]) / (fabs(o) + 1e-3);
+                if (e > emax)
+                    emax = e, fprintf(stderr, "CONVCHK max rel err %.3g\n", emax);
+            }
+        }
+        free(v);
+#else
+        dn_conv_vec(m, J, c0, c1, cs, cw, sl, wq, convc, part);
+#endif
+        return;
+    }
     for (int t = 0; t < J->n; t++) {
+        if (sl && t > 0 && t % sl == 0)
+            memcpy(cs + (size_t)c0 * (K - 1), m->conv_seg + (size_t)c0 * (K - 1),
+                   sizeof(float) * (size_t)(c1 - c0) * (K - 1));
         const float *in = J->qkvz + (size_t)t * wq;
         float *conv = m->dn_conv + (size_t)t * convc;
         for (int ch = c0; ch < c1; ch++) {
@@ -712,11 +805,217 @@ static void dn_heads_part(void *c, int part, int nparts) {
     }
 }
 
+/* The DeltaNet heads chunked (m->dn_chunk tokens per chunk; the gated delta rule in its WY form). Per head, with
+ * S0 the state at the chunk start, d_t the token decays, lg_t = sum_{u<=t} log d_u inside the chunk, gamma_t = e^lg_t:
+ *   u_t = beta_t (v_t - gamma_t S0^T k_t - sum_{s<t} e^(lg_t-lg_s) (k_t.k_s) u_s)      (forward substitution)
+ *   o_t = gamma_t S0^T q_t + sum_{s<=t} e^(lg_t-lg_s) (q_t.k_s) u_s
+ *   S   = gamma_C S0 + sum_s e^(lg_C-lg_s) k_s u_s^T
+ * -- the token recurrence (dn_heads_part) unrolled, each step a matrix product. The state leaves materialized
+ * (sigma = 1). Only without speculation (no checkpoint / replay records). */
+#define DNC_PARTS 8
+#define DNC_C QW_DN_CHUNK_MAX
+static float dnc_ks[DNC_PARTS][DNC_C * 256], dnc_qs[DNC_PARTS][DNC_C * 256], dnc_u[DNC_PARTS][DNC_C * 256],
+    dnc_kt[DNC_PARTS][256 * DNC_C], dnc_kk[DNC_PARTS][DNC_C * DNC_C], dnc_qk[DNC_PARTS][DNC_C * DNC_C];
+#define DNC_SSEG (128 * 128)
+static qw_state_t dnc_sseg[DNC_PARTS][DNC_SSEG]; /* a segment's copy of the head state */
+
+/* Y[m][0..N) = beta Y[m][..] + sum_k A[m][k] B[k][..] for m < M; A by row pointers, B row-major (ldb), N % 16 == 0.
+ * 4 x 16 register tiles (aarch64), accumulators never leave the registers within a tile. */
+static void dnc_gemm(float *Y, int ldy, const float *const *A, int M, int K, const float *B, int ldb, int N,
+                     float beta) {
+    int m = 0;
+#ifdef __aarch64__
+    for (; m + 4 <= M; m += 4) {
+        const float *a0 = A[m], *a1 = A[m + 1], *a2 = A[m + 2], *a3 = A[m + 3];
+        for (int n0 = 0; n0 < N; n0 += 16) {
+            float32x4_t c[4][4];
+            for (int r = 0; r < 4; r++)
+                for (int q = 0; q < 4; q++)
+                    c[r][q] = beta != 0.0f ? vmulq_n_f32(vld1q_f32(Y + (size_t)(m + r) * ldy + n0 + 4 * q), beta)
+                                           : vdupq_n_f32(0);
+            const float *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) {
+                const float32x4_t b0 = vld1q_f32(b), b1 = vld1q_f32(b + 4), b2 = vld1q_f32(b + 8),
+                                  b3 = vld1q_f32(b + 12);
+                const float x[4] = {a0[k], a1[k], a2[k], a3[k]};
+                for (int r = 0; r < 4; r++) {
+                    c[r][0] = vfmaq_n_f32(c[r][0], b0, x[r]), c[r][1] = vfmaq_n_f32(c[r][1], b1, x[r]);
+                    c[r][2] = vfmaq_n_f32(c[r][2], b2, x[r]), c[r][3] = vfmaq_n_f32(c[r][3], b3, x[r]);
+                }
+            }
+            for (int r = 0; r < 4; r++)
+                for (int q = 0; q < 4; q++)
+                    vst1q_f32(Y + (size_t)(m + r) * ldy + n0 + 4 * q, c[r][q]);
+        }
+    }
+#endif
+    for (; m < M; m++) {
+        float *y = Y + (size_t)m * ldy;
+        for (int n = 0; n < N; n++)
+            y[n] = beta != 0.0f ? beta * y[n] : 0.0f;
+        for (int k = 0; k < K; k++) {
+            const float a = A[m][k], *b = B + (size_t)k * ldb;
+            for (int n = 0; n < N; n++)
+                y[n] += a * b[n];
+        }
+    }
+}
+
+/* y[0..vd) = y0 scale + sum_{s < ns} w[s] U[s][..]  (vd % 16 == 0 on aarch64: 64-wide halves in registers) */
+static void dnc_axpys(float *y, const float *y0, float scale, const float *w, const float *U, int ns, int vd) {
+    int j0 = 0;
+#ifdef __aarch64__
+    for (; j0 + 64 <= vd; j0 += 64) {
+        float32x4_t c[16];
+        for (int q = 0; q < 16; q++)
+            c[q] = vmulq_n_f32(vld1q_f32(y0 + j0 + 4 * q), scale);
+        for (int s2 = 0; s2 < ns; s2++) {
+            const float *u = U + (size_t)s2 * vd + j0;
+            const float ws = w[s2];
+            for (int q = 0; q < 16; q++)
+                c[q] = vfmaq_n_f32(c[q], vld1q_f32(u + 4 * q), ws);
+        }
+        for (int q = 0; q < 16; q++)
+            vst1q_f32(y + j0 + 4 * q, c[q]);
+    }
+#endif
+    for (int j = j0; j < vd; j++) {
+        float a = y0[j] * scale;
+        for (int s2 = 0; s2 < ns; s2++)
+            a += w[s2] * U[(size_t)s2 * vd + j];
+        y[j] = a;
+    }
+}
+
+static void dn_heads_chunk_part(void *c, int part, int nparts) {
+    if (part >= DNC_PARTS || nparts > DNC_PARTS) { /* more parts than scratch sets: the recurrence */
+        dn_heads_part(c, part, nparts);
+        return;
+    }
+    const struct dn_job *J = (const struct dn_job *)c;
+    qw_model *m = J->m;
+    const qw_layer *L = &m->layer[J->li];
+    const int n = J->n, kd = m->la_kd, vd = m->la_vd, kh = m->la_kh, vh = m->la_vh;
+    const int keyd = kh * kd, vald = vh * vd, convc = 2 * keyd + vald, wq = convc + vald;
+    const int CH = m->dn_chunk;
+    const float *Alog = (const float *)L->A_log.data, *dtb = (const float *)L->dt_bias.data;
+    const float *nw = (const float *)L->la_norm.data;
+    float *KS = dnc_ks[part], *QS = dnc_qs[part], *U = dnc_u[part], *KT = dnc_kt[part], *KK = dnc_kk[part],
+          *QK = dnc_qk[part];
+    for (int h = vh * part / nparts; h < vh * (part + 1) / nparts; h++) {
+        const int hk = h / (vh / kh);
+        qw_state_t *S = J->Slive + (size_t)h * kd * vd;
+        { /* materialize the lazy decay: S = sigma Sm */
+            const float sg = J->Glive[h];
+            if (sg != 1.0f)
+                for (size_t i = 0; i < (size_t)kd * vd; i++)
+                    S[i] *= sg;
+            J->Glive[h] = 1.0f;
+        }
+        const int SL = m->seg_n > 1 ? m->seg_len : n, NS = m->seg_n > 1 ? m->seg_n : 1;
+        qw_state_t *const Slive = S;
+        for (int sg = 0; sg < NS; sg++) {
+            const int tb = sg * SL, te = tb + SL; /* a segment continues the live state on a copy of it */
+            if (NS > 1)
+                S = dnc_sseg[part], memcpy(S, Slive, sizeof(qw_state_t) * (size_t)kd * vd);
+            for (int c0 = tb; c0 < te; c0 += CH) {
+                const int C = te - c0 < CH ? te - c0 : CH, CP = (C + 15) & ~15; /* CP: C padded for the 16-wide tiles */
+                const float *kp[DNC_C], *qp[DNC_C], *ktp[256];
+                float lg[DNC_C], beta[DNC_C], w[DNC_C];
+                float acc = 0;
+                for (int t = 0; t < C; t++) {
+                    const int tt = c0 + t;
+                    const float *a = J->ab + (size_t)tt * 2 * vh, *b = a + vh;
+                    kp[t] = m->dn_k + (size_t)tt * keyd + hk * kd, qp[t] = m->dn_q + (size_t)tt * keyd + hk * kd;
+                    acc += -expf(Alog[h]) * softplus(a[h] + dtb[h]);
+                    lg[t] = acc, beta[t] = sigm(b[h]);
+                }
+                for (int i = 0; i < kd; i++) { /* K^T [kd][CP], zero past C */
+                    float *r = KT + (size_t)i * CP;
+                    for (int t = 0; t < C; t++)
+                        r[t] = kp[t][i];
+                    for (int t = C; t < CP; t++)
+                        r[t] = 0;
+                    ktp[i] = r;
+                }
+                dnc_gemm(KS, vd, kp, C, kd, S, vd, vd, 0.0f);
+                dnc_gemm(QS, vd, qp, C, kd, S, vd, vd, 0.0f);
+                dnc_gemm(KK, CP, kp, C, kd, KT, CP, CP, 0.0f);
+                dnc_gemm(QK, CP, qp, C, kd, KT, CP, CP, 0.0f);
+                for (int t = 0; t < C; t++) { /* u_t, then o_t (needs u_s, s <= t) */
+                    const float g = expf(lg[t]);
+                    const float *v = m->dn_conv + (size_t)(c0 + t) * convc + 2 * keyd + h * vd;
+                    float *ks = KS + (size_t)t * vd, *u = U + (size_t)t * vd;
+                    for (int j = 0; j < vd; j++)
+                        ks[j] = v[j] - g * ks[j];
+                    for (int s2 = 0; s2 < t; s2++)
+                        w[s2] = -expf(lg[t] - lg[s2]) * KK[t * CP + s2];
+                    dnc_axpys(u, ks, 1.0f, w, U, t, vd);
+                    for (int j = 0; j < vd; j++)
+                        u[j] *= beta[t];
+                    for (int s2 = 0; s2 <= t; s2++)
+                        w[s2] = expf(lg[t] - lg[s2]) * QK[t * CP + s2];
+                    float *out = J->o + (size_t)(c0 + t) * vald + h * vd;
+                    dnc_axpys(out, QS + (size_t)t * vd, g, w, U, t + 1, vd);
+                    const float *z = J->qkvz + (size_t)(c0 + t) * wq + convc;
+                    rmsnorm(out, out, nw, vd, m->eps, 0);
+                    float zg[256];
+                    silu_vec(zg, z + h * vd, out, vd);
+                    memcpy(out, zg, sizeof(float) * vd);
+                }
+                { /* S = gamma_C S + K^T diag(e^(lg_C - lg_s)) U */
+                    for (int s2 = 0; s2 < C; s2++) {
+                        const float ws = expf(lg[C - 1] - lg[s2]);
+                        float *us = U + (size_t)s2 * vd;
+                        for (int j = 0; j < vd; j++)
+                            us[j] *= ws;
+                    }
+                    dnc_gemm(S, vd, ktp, kd, C, U, vd, vd, expf(lg[C - 1]));
+                }
+            }
+        }
+        S = Slive;
+    }
+}
+
+/* DeltaNet: per token the l2norm of q / k per head (q also / sqrt(kd)) and the speculative-replay records, tokens
+ * in parts */
+static void dn_l2_part(void *c, int part, int nparts) {
+    const struct dnc_job *J = (const struct dnc_job *)c;
+    qw_model *m = J->m;
+    const int li = J->li, n = J->n;
+    const int kd = m->la_kd, vd = m->la_vd, kh = m->la_kh, vh = m->la_vh;
+    const int keyd = kh * kd, vald = vh * vd, convc = 2 * keyd + vald, wq = convc + vald;
+    const float *qkvz = J->qkvz;
+    (void)li;
+    for (int t = n * part / nparts; t < n * (part + 1) / nparts; t++) {
+        const float *in = qkvz + (size_t)t * wq;
+        const float *conv = m->dn_conv + (size_t)t * convc;
+        float *qn = m->dn_q + (size_t)t * keyd, *kn = m->dn_k + (size_t)t * keyd;
+        const int spec = m->ckpt_t >= 0 && t > m->ckpt_t;
+        const int rs = spec ? t - m->ckpt_t - 1 : -1; /* the record slot of a speculative token */
+        const size_t rbase = (size_t)m->slot[li] * QW_MAX_SPEC + (rs >= 0 ? rs : 0);
+        if (rs >= 0 && rs < QW_MAX_SPEC)
+            memcpy(m->rec_in + rbase * convc, in, sizeof(float) * convc);
+        for (int h = 0; h < kh; h++) { /* l2norm q, k per head; q / sqrt(kd) */
+            double sq = 0, sk = 0;
+            for (int i = 0; i < kd; i++)
+                sq += (double)conv[h * kd + i] * conv[h * kd + i],
+                    sk += (double)conv[keyd + h * kd + i] * conv[keyd + h * kd + i];
+            const float rq = 1.0f / sqrtf((float)sq + 1e-6f) / sqrtf((float)kd), rk = 1.0f / sqrtf((float)sk + 1e-6f);
+            for (int i = 0; i < kd; i++)
+                qn[h * kd + i] = conv[h * kd + i] * rq, kn[h * kd + i] = conv[keyd + h * kd + i] * rk;
+        }
+        if (rs >= 0 && rs < QW_MAX_SPEC)
+            memcpy(m->rec_k + rbase * keyd, kn, sizeof(float) * keyd);
+    }
+}
+
 /* linear attention for n tokens: m->xn (normed) -> m->buf2 (out_proj input -> output via matmul) */
 static void linear_attn(qw_model *m, int li, int n) {
     const qw_layer *L = &m->layer[li];
-    const int kd = m->la_kd, vd = m->la_vd, kh = m->la_kh, vh = m->la_vh;
-    const int keyd = kh * kd, vald = vh * vd, convc = 2 * keyd + vald, wq = convc + vald;
+    const int kd = m->la_kd, vd = m->la_vd, vh = m->la_vh;
+    const int vald = vh * vd;
     float *qkvz = m->buf0, *ab = m->buf1;
     {
         PROF_T0(m);
@@ -744,26 +1043,9 @@ static void linear_attn(qw_model *m, int li, int n) {
         struct dnc_job cj = {m, li, n, qkvz};
         par_run(m, dn_conv_part, &cj);
     }
-    for (int t = 0; t < n; t++) {
-        const float *in = qkvz + (size_t)t * wq;
-        const float *conv = m->dn_conv + (size_t)t * convc;
-        float *qn = m->dn_q + (size_t)t * keyd, *kn = m->dn_k + (size_t)t * keyd;
-        const int spec = m->ckpt_t >= 0 && t > m->ckpt_t;
-        const int rs = spec ? t - m->ckpt_t - 1 : -1; /* the record slot of a speculative token */
-        const size_t rbase = (size_t)m->slot[li] * QW_MAX_SPEC + (rs >= 0 ? rs : 0);
-        if (rs >= 0 && rs < QW_MAX_SPEC)
-            memcpy(m->rec_in + rbase * convc, in, sizeof(float) * convc);
-        for (int h = 0; h < kh; h++) { /* l2norm q, k per head; q / sqrt(kd) */
-            double sq = 0, sk = 0;
-            for (int i = 0; i < kd; i++)
-                sq += (double)conv[h * kd + i] * conv[h * kd + i],
-                    sk += (double)conv[keyd + h * kd + i] * conv[keyd + h * kd + i];
-            const float rq = 1.0f / sqrtf((float)sq + 1e-6f) / sqrtf((float)kd), rk = 1.0f / sqrtf((float)sk + 1e-6f);
-            for (int i = 0; i < kd; i++)
-                qn[h * kd + i] = conv[h * kd + i] * rq, kn[h * kd + i] = conv[keyd + h * kd + i] * rk;
-        }
-        if (rs >= 0 && rs < QW_MAX_SPEC)
-            memcpy(m->rec_k + rbase * keyd, kn, sizeof(float) * keyd);
+    {
+        struct dnc_job lj = {m, li, n, qkvz};
+        par_run(m, dn_l2_part, &lj);
     }
     const double tc1 = m->now ? m->now() : 0;
     if (m->now)
@@ -771,7 +1053,33 @@ static void linear_attn(qw_model *m, int li, int n) {
     /* phase 2, per head then per token: the head's state (kd x vd) stays in cache across the forward's tokens */
     {
         struct dn_job dj = {m, li, n, qkvz, ab, o, Slive, Sspec, Glive, Gspec};
-        par_run(m, dn_heads_part, &dj);
+#ifdef QW_DN_CHUNK_CHECK /* both forms from the same state: relative error of the output and the state */
+        if (m->dn_chunk > 0 && m->ckpt_t < 0) {
+            const size_t ns = (size_t)vh * kd * vd, no = (size_t)n * vald;
+            float *s0 = (float *)malloc(ns * 4), *g0 = (float *)malloc(vh * 4), *o1 = (float *)malloc(no * 4),
+                  *s1 = (float *)malloc(ns * 4);
+            memcpy(s0, Slive, ns * 4), memcpy(g0, Glive, vh * 4);
+            par_run(m, dn_heads_part, &dj);
+            memcpy(o1, o, no * 4);
+            for (size_t i = 0; i < ns; i++) /* materialized reference state */
+                s1[i] = Slive[i] * Glive[i / ((size_t)kd * vd)];
+            memcpy(Slive, s0, ns * 4), memcpy(Glive, g0, vh * 4);
+            par_run(m, dn_heads_chunk_part, &dj);
+            double eo = 0, no2 = 0, es = 0, ns2 = 0;
+            for (size_t i = 0; i < no; i++)
+                eo += (o[i] - o1[i]) * (double)(o[i] - o1[i]), no2 += (double)o1[i] * o1[i];
+            for (size_t i = 0; i < ns; i++)
+                es += (Slive[i] - s1[i]) * (double)(Slive[i] - s1[i]), ns2 += (double)s1[i] * s1[i];
+            fprintf(stderr, "DNCHK layer %d n %d: out rel err %.3g, state rel err %.3g\n", li, n, sqrt(eo / no2),
+                    sqrt(es / (ns2 + 1e-30)));
+            free(s0), free(g0), free(o1), free(s1);
+        } else
+#endif
+            if (m->dn_chunk > 0 && m->dn_chunk <= QW_DN_CHUNK_MAX && m->ckpt_t < 0 && vd <= 256 &&
+                (m->seg_n <= 1 || (size_t)kd * vd <= DNC_SSEG))
+            par_run(m, dn_heads_chunk_part, &dj);
+        else
+            par_run(m, dn_heads_part, &dj);
     }
     if (m->now)
         m->prof[QW_P_DN_HEADS] += m->now() - tc1;
@@ -782,64 +1090,210 @@ static void linear_attn(qw_model *m, int li, int n) {
     PROF_ADD(m, QW_P_MATMUL);
 }
 
-static void rope(float *v, int pos, int rot, float theta) {
-    const int h = rot / 2;
-    for (int i = 0; i < h; i++) {
-        const float f = (float)pos / powf(theta, (float)(2 * i) / (float)rot);
-        const float c = cosf(f), s = sinf(f), a = v[i], b = v[i + h];
-        v[i] = a * c - b * s, v[i + h] = b * c + a * s;
-    }
-}
-
 struct fa_job {
     qw_model *m;
     const qw_layer *L;
-    const float *qkv, *kc, *vc;
+    const float *qkv;
+    float *kc, *vc;
     float *att;
     int n, pos;
+    const float *cs, *sn; /* RoPE cos / sin per pass token [n][rot / 2] */
+    float *scr;           /* per part: the G query heads' scores [FA_PARTS][G][pos + n] (allocated by the caller) */
 };
+#define FA_PARTS 16
 
-/* full attention for a range of query heads over the pass's tokens (the K / V cache is already written) */
-static void fa_heads_part(void *c, int part, int nparts) {
+/* RoPE with the angles of one position precomputed (rope_angles): the same products as rope() */
+static void rope_angles(float *cs, float *sn, int pos, int rot, float theta) {
+    for (int i = 0; i < rot / 2; i++) {
+        const float f = (float)pos / powf(theta, (float)(2 * i) / (float)rot);
+        cs[i] = cosf(f), sn[i] = sinf(f);
+    }
+}
+static void rope_tab(float *v, int rot, const float *cs, const float *sn) {
+    const int h = rot / 2;
+    for (int i = 0; i < h; i++) {
+        const float a = v[i], b = v[i + h];
+        v[i] = a * cs[i] - b * sn[i], v[i + h] = b * cs[i] + a * sn[i];
+    }
+}
+
+/* the pass's K (k_norm + RoPE) and V into the cache, tokens in parts */
+static void fa_kv_part(void *c, int part, int nparts) {
     const struct fa_job *J = (const struct fa_job *)c;
     qw_model *m = J->m;
     const int H = m->heads, KV = m->kv_heads, D = m->head_dim, qd = H * D * 2, kvd = KV * D;
     const int rot = (int)(D * m->rope_frac), wq = qd + 2 * kvd;
-    const float *qnw = (const float *)J->L->q_norm.data, *kc = J->kc, *vc = J->vc;
-    float sc[J->pos + J->n], q[256];
-    for (int t = 0; t < J->n; t++) {
+    const float *knw = (const float *)J->L->k_norm.data;
+    for (int t = J->n * part / nparts; t < J->n * (part + 1) / nparts; t++) {
         const int p = J->pos + t;
         const float *row = J->qkv + (size_t)t * wq;
-        float *o = J->att + (size_t)t * H * D;
-        for (int h = H * part / nparts; h < H * (part + 1) / nparts; h++) {
-            const float *qh = row + h * 2 * D, *gate = qh + D;
-            rmsnorm(q, qh, qnw, D, m->eps, 1);
-            rope(q, p, rot, m->theta);
-            const int j = h / (H / KV);
-            float mx = -1e30f, sum = 0;
-            for (int s = 0; s <= p; s++) {
-                sc[s] = dot(q, kc + (size_t)s * kvd + j * D, D) / sqrtf((float)D);
-                mx = sc[s] > mx ? sc[s] : mx;
-            }
-            for (int s = 0; s <= p; s++)
-                sc[s] = expf(sc[s] - mx), sum += sc[s];
-            float *oh = o + h * D;
-            for (int i = 0; i < D; i++)
-                oh[i] = 0;
-            for (int s = 0; s <= p; s++) {
-                const float w = sc[s] / sum, *vp = vc + (size_t)s * kvd + j * D;
-                for (int i = 0; i < D; i++)
-                    oh[i] += w * vp[i];
-            }
-            for (int i = 0; i < D; i++)
-                oh[i] *= sigm(gate[i]);
+        for (int j = 0; j < KV; j++) {
+            float *kp = J->kc + (size_t)p * kvd + j * D;
+            rmsnorm(kp, row + qd + j * D, knw, D, m->eps, 1);
+            rope_tab(kp, rot, J->cs + (size_t)t * (rot / 2), J->sn + (size_t)t * (rot / 2));
+            memcpy(J->vc + (size_t)p * kvd + j * D, row + qd + kvd + j * D, sizeof(float) * D);
         }
     }
 }
 
-static void full_attn(qw_model *m, const qw_layer *L, float *kc, float *vc, int n, int pos) {
-    const int H = m->heads, KV = m->kv_heads, D = m->head_dim, qd = H * D * 2, kvd = KV * D;
+/* full attention over the pass's (token, KV head) pairs, interleaved over the parts (the causal cost grows with the
+ * token): the G = H / KV query heads of a KV head together, each K / V row read once for all of them; the K / V
+ * cache is already written */
+static void fa_heads_part(void *c, int part, int nparts) {
+    const struct fa_job *J = (const struct fa_job *)c;
+    qw_model *m = J->m;
+    const int H = m->heads, KV = m->kv_heads, D = m->head_dim, qd = H * D * 2, kvd = KV * D, G = H / KV;
     const int rot = (int)(D * m->rope_frac), wq = qd + 2 * kvd;
+    const float *qnw = (const float *)J->L->q_norm.data, *kc = J->kc, *vc = J->vc;
+    const float isd = 1.0f / sqrtf((float)D);
+    if (part >= FA_PARTS)
+        return;
+    const int ctx = J->pos + J->n;
+    float *scb = J->scr + (size_t)part * G * ctx, q[G][D], mx[G], sum[G];
+#define sc(g, s_) scb[(size_t)(g) * ctx + (s_)]
+    /* segments (m->seg_n > 1): token t of segment sg = t / SL sees the cache rows [0, pos) of the shared prefix and
+     * its own segment's [pos + sg SL, pos + t]; its K / V were stored at row pos + t, its position is pos + t % SL */
+    const int SL = m->seg_n > 1 ? m->seg_len : J->n;
+    for (int idx = part % nparts; nparts <= FA_PARTS && idx < J->n * KV; idx += nparts) {
+        const int t = idx / KV, j = idx % KV, p = J->pos + t % SL, sbase = (t / SL) * SL;
+        const float *row = J->qkv + (size_t)t * wq;
+        float *o = J->att + (size_t)t * H * D;
+        for (int g = 0; g < G; g++) {
+            rmsnorm(q[g], row + (j * G + g) * 2 * D, qnw, D, m->eps, 1);
+            rope_tab(q[g], rot, J->cs + (size_t)t * (rot / 2), J->sn + (size_t)t * (rot / 2));
+            mx[g] = -1e30f, sum[g] = 0;
+        }
+#define FA_ROW(s_) ((s_) < J->pos ? (s_) : (s_) + sbase)
+        for (int s2 = 0; s2 <= p; s2++) {
+            const float *kp = kc + (size_t)FA_ROW(s2) * kvd + j * D;
+            for (int g = 0; g < G; g++) {
+                const float v = dot(q[g], kp, D) * isd;
+                sc(g, s2) = v, mx[g] = v > mx[g] ? v : mx[g];
+            }
+        }
+        for (int g = 0; g < G; g++) {
+            for (int s2 = 0; s2 <= p; s2++)
+                sc(g, s2) = expf(sc(g, s2) - mx[g]), sum[g] += sc(g, s2);
+            const float inv = 1.0f / sum[g];
+            for (int s2 = 0; s2 <= p; s2++)
+                sc(g, s2) *= inv;
+            float *oh = o + (j * G + g) * D;
+            for (int i = 0; i < D; i++)
+                oh[i] = 0;
+        }
+        for (int s2 = 0; s2 <= p; s2++) {
+            const float *vp = vc + (size_t)FA_ROW(s2) * kvd + j * D;
+            for (int g = 0; g < G; g++) {
+                const float w = sc(g, s2);
+                float *oh = o + (j * G + g) * D;
+                for (int i = 0; i < D; i++)
+                    oh[i] += w * vp[i];
+            }
+        }
+        for (int g = 0; g < G; g++) {
+            float *oh = o + (j * G + g) * D;
+            const float *gate = row + (j * G + g) * 2 * D + D;
+            for (int i = 0; i < D; i++)
+                oh[i] *= sigm(gate[i]);
+        }
+    }
+#undef sc
+#undef FA_ROW
+}
+
+/* fa_heads_part as matrix products: per KV head, a block of FA_TB tokens x the G query heads = 16 queries; scores
+ * Y[s][16] = K Q^T over the rows the block sees, causal mask + softmax per query, then O = P V -- each K / V row read
+ * once for 16 queries, NEON register tiles (dnc_gemm). Needs G * FA_TB == 16 and head_dim % 16 == 0. */
+#define FA_Q 16
+static const float *fa_rows[FA_PARTS][2048]; /* per part: the K row of each logical position */
+static void fa_gemm_part(void *c, int part, int nparts) {
+    const struct fa_job *J = (const struct fa_job *)c;
+    qw_model *m = J->m;
+    const int H = m->heads, KV = m->kv_heads, D = m->head_dim, qd = H * D * 2, kvd = KV * D, G = H / KV;
+    const int rot = (int)(D * m->rope_frac), wq = qd + 2 * kvd, TB = FA_Q / G;
+    const float *qnw = (const float *)J->L->q_norm.data;
+    const float isd = 1.0f / sqrtf((float)D);
+    const int SL = m->seg_n > 1 ? m->seg_len : J->n, ctx = J->pos + J->n;
+    if (part >= FA_PARTS || nparts > FA_PARTS)
+        return;
+    float *Y = J->scr + (size_t)part * (2 * (size_t)FA_Q * ctx + (size_t)FA_Q * D + (size_t)D * FA_Q);
+    float *P = Y + (size_t)FA_Q * ctx, *QT = P + (size_t)FA_Q * ctx, *Ob = QT + (size_t)D * FA_Q;
+    const float **rows = fa_rows[part];
+    const float *prow[FA_Q];
+    /* blocks of up to TB tokens inside one segment, x the KV heads, interleaved over the parts */
+    int bi = 0;
+    for (int t0 = 0; t0 < J->n;) {
+        const int send = (t0 / SL + 1) * SL, nt = send - t0 < TB ? send - t0 : TB;
+        for (int j = 0; j < KV; j++, bi++) {
+            if (bi % nparts != part)
+                continue;
+            const int sbase = (t0 / SL) * SL;
+            int pmax = 0, pt[FA_Q];
+            float q[256];
+            for (int r = 0; r < FA_Q; r++) { /* query r = token r / G, head g = r % G; padding rows are zero */
+                const int ti = r / G, g = r % G;
+                if (ti >= nt) {
+                    for (int d = 0; d < D; d++)
+                        QT[(size_t)d * FA_Q + r] = 0;
+                    pt[r] = -1;
+                    continue;
+                }
+                const int t = t0 + ti, p = J->pos + t % SL;
+                const float *row = J->qkv + (size_t)t * wq;
+                rmsnorm(q, row + (j * G + g) * 2 * D, qnw, D, m->eps, 1);
+                rope_tab(q, rot, J->cs + (size_t)t * (rot / 2), J->sn + (size_t)t * (rot / 2));
+                for (int d = 0; d < D; d++)
+                    QT[(size_t)d * FA_Q + r] = q[d] * isd;
+                pt[r] = p, pmax = p > pmax ? p : pmax;
+            }
+            const int S = pmax + 1; /* logical positions 0 .. pmax: rows [0, pos) then the segment's */
+            for (int s2 = 0; s2 < S; s2++)
+                rows[s2] = J->kc + (size_t)(s2 < J->pos ? s2 : s2 + sbase) * kvd + j * D;
+            dnc_gemm(Y, FA_Q, rows, S, D, QT, FA_Q, FA_Q, 0.0f);
+            for (int r = 0; r < FA_Q; r++) {
+                float *pr = P + (size_t)r * ctx;
+                if (pt[r] < 0) {
+                    for (int s2 = 0; s2 < S; s2++)
+                        pr[s2] = 0;
+                    continue;
+                }
+                float mx = -1e30f, sum = 0;
+                for (int s2 = 0; s2 <= pt[r]; s2++)
+                    mx = Y[(size_t)s2 * FA_Q + r] > mx ? Y[(size_t)s2 * FA_Q + r] : mx;
+                for (int s2 = 0; s2 <= pt[r]; s2++)
+                    sum += pr[s2] = expf(Y[(size_t)s2 * FA_Q + r] - mx);
+                const float inv = 1.0f / sum;
+                for (int s2 = 0; s2 <= pt[r]; s2++)
+                    pr[s2] *= inv;
+                for (int s2 = pt[r] + 1; s2 < S; s2++)
+                    pr[s2] = 0;
+            }
+            const int np = S < J->pos ? S : J->pos; /* O = P V: the prefix rows, then the segment's (contiguous) */
+            for (int r = 0; r < FA_Q; r++)
+                prow[r] = P + (size_t)r * ctx;
+            dnc_gemm(Ob, D, prow, FA_Q, np, J->vc + (size_t)j * D, kvd, D, 0.0f);
+            if (S > J->pos) {
+                for (int r = 0; r < FA_Q; r++)
+                    prow[r] = P + (size_t)r * ctx + J->pos;
+                dnc_gemm(Ob, D, prow, FA_Q, S - J->pos, J->vc + (size_t)(J->pos + sbase) * kvd + j * D, kvd, D,
+                         np > 0 ? 1.0f : 0.0f);
+            }
+            for (int r = 0; r < FA_Q; r++) {
+                if (pt[r] < 0)
+                    continue;
+                const int t = t0 + r / G, g = r % G;
+                float *oh = J->att + (size_t)t * H * D + (j * G + g) * D;
+                const float *gate = J->qkv + (size_t)t * wq + (j * G + g) * 2 * D + D, *ob = Ob + (size_t)r * D;
+                for (int i2 = 0; i2 < D; i2++)
+                    oh[i2] = ob[i2] * sigm(gate[i2]);
+            }
+        }
+        t0 += nt;
+    }
+}
+
+static void full_attn(qw_model *m, const qw_layer *L, float *kc, float *vc, int n, int pos) {
+    const int D = m->head_dim, rot = (int)(D * m->rope_frac);
     float *qkv = m->buf0, *att = m->buf1;
     {
         PROF_T0(m);
@@ -847,20 +1301,50 @@ static void full_attn(qw_model *m, const qw_layer *L, float *kc, float *vc, int 
         PROF_ADD(m, QW_P_MATMUL);
     }
     PROF_T0(m);
-    const float *knw = (const float *)L->k_norm.data;
-    for (int t = 0; t < n; t++) { /* k_norm + RoPE into the cache, v as is */
-        const int p = pos + t;
-        const float *row = qkv + (size_t)t * wq;
-        for (int j = 0; j < KV; j++) {
-            float *kp = kc + (size_t)p * kvd + j * D;
-            rmsnorm(kp, row + qd + j * D, knw, D, m->eps, 1);
-            rope(kp, p, rot, m->theta);
-            memcpy(vc + (size_t)p * kvd + j * D, row + qd + kvd + j * D, sizeof(float) * D);
-        }
+    static float *cs, *sn; /* grown to the largest pass */
+    static size_t cap;
+    const size_t need = (size_t)n * (rot / 2 > 0 ? rot / 2 : 1);
+    if (need > cap) {
+        free(cs), free(sn);
+        cs = (float *)malloc(need * sizeof(float)), sn = (float *)malloc(need * sizeof(float));
+        cap = need;
     }
+    const int SL = m->seg_n > 1 ? m->seg_len : n; /* segments: token t sits at position pos + t % SL */
+    for (int t = 0; t < n; t++)
+        rope_angles(cs + (size_t)t * (rot / 2), sn + (size_t)t * (rot / 2), pos + t % SL, rot, m->theta);
     {
-        struct fa_job fj = {m, L, qkv, kc, vc, att, n, pos};
-        par_run(m, fa_heads_part, &fj);
+        struct fa_job fj = {m, L, qkv, kc, vc, att, n, pos, cs, sn, NULL};
+        par_run(m, fa_kv_part, &fj);
+        static float *scr;
+        static size_t scap;
+        const int G = m->heads / m->kv_heads,
+                  gemm = FA_Q % G == 0 && m->head_dim % 16 == 0 && m->head_dim <= 256 && pos + n <= 2048;
+        const size_t sneed = gemm ? (size_t)FA_PARTS * (2 * (size_t)FA_Q * (pos + n) + 2 * (size_t)FA_Q * m->head_dim)
+                                  : (size_t)FA_PARTS * G * (pos + n);
+        if (sneed > scap) {
+            free(scr);
+            scr = (float *)malloc(sneed * sizeof(float));
+            scap = sneed;
+        }
+        fj.scr = scr;
+#ifdef QW_FA_CHECK /* the GEMM form against the per-head loop, every layer */
+        if (gemm) {
+            const size_t na = (size_t)n * m->heads * m->head_dim;
+            float *ref = (float *)malloc(na * sizeof(float));
+            float *scr2 = (float *)malloc((size_t)FA_PARTS * G * (pos + n) * sizeof(float));
+            struct fa_job f2 = fj;
+            f2.scr = scr2;
+            par_run(m, fa_heads_part, &f2);
+            memcpy(ref, att, na * sizeof(float));
+            par_run(m, fa_gemm_part, &fj);
+            double e = 0, r = 0;
+            for (size_t i = 0; i < na; i++)
+                e += (att[i] - ref[i]) * (double)(att[i] - ref[i]), r += (double)ref[i] * ref[i];
+            fprintf(stderr, "FACHK n %d pos %d seg %d: rel err %.3g\n", n, pos, m->seg_n, sqrt(e / (r + 1e-30)));
+            free(ref), free(scr2);
+        } else
+#endif
+            par_run(m, gemm ? fa_gemm_part : fa_heads_part, &fj);
     }
     PROF_ADD(m, QW_P_ATTN);
     PROF_RE(m);
@@ -878,10 +1362,14 @@ static void mlp(qw_model *m, const qw_layer *L, int n) {
     }
     {
         PROF_T0(m);
-        for (int t = 0; t < n; t++) {
-            struct silu_job sj = {h + (size_t)t * F, gu + (size_t)t * 2 * F, gu + (size_t)t * 2 * F + F, F};
-            par_run(m, silu_part, &sj);
-        }
+        if (n >= 8) { /* one dispatch, tokens in parts (each row the same silu_vec call as below) */
+            struct silu_rows_job rj = {h, gu, n, F};
+            par_run(m, silu_rows_part, &rj);
+        } else
+            for (int t = 0; t < n; t++) {
+                struct silu_job sj = {h + (size_t)t * F, gu + (size_t)t * 2 * F, gu + (size_t)t * 2 * F + F, F};
+                par_run(m, silu_part, &sj);
+            }
         PROF_ADD(m, QW_P_MLPACT);
     }
     PROF_T0(m);
@@ -890,21 +1378,44 @@ static void mlp(qw_model *m, const qw_layer *L, int n) {
 }
 
 /* one decoder layer on m->x (n tokens): attention (full or linear) and the MLP, each with its residual */
-static void decoder_layer(qw_model *m, const qw_layer *L, int li, float *kc, float *vc, int n, int pos) {
+/* x += add (optional), then xn = rmsnorm(x) (optional), tokens in parts -- the same per-token operations */
+struct resnorm_job {
+    qw_model *m;
+    const float *add, *nw;
+    int n;
+};
+static void resnorm_part(void *c, int part, int nparts) {
+    const struct resnorm_job *j = (const struct resnorm_job *)c;
+    qw_model *m = j->m;
     const int Hd = m->hidden;
-    for (int t = 0; t < n; t++)
-        rmsnorm(m->xn + (size_t)t * Hd, m->x + (size_t)t * Hd, (const float *)L->in_norm.data, Hd, m->eps, 1);
+    for (int t = j->n * part / nparts; t < j->n * (part + 1) / nparts; t++) {
+        float *x = m->x + (size_t)t * Hd;
+        if (j->add)
+            for (int i = 0; i < Hd; i++)
+                x[i] += j->add[(size_t)t * Hd + i];
+        if (j->nw)
+            rmsnorm(m->xn + (size_t)t * Hd, x, j->nw, Hd, m->eps, 1);
+    }
+}
+
+static void decoder_layer(qw_model *m, const qw_layer *L, int li, float *kc, float *vc, int n, int pos) {
+    {
+        struct resnorm_job rj = {m, NULL, (const float *)L->in_norm.data, n};
+        par_run(m, resnorm_part, &rj);
+    }
     if (L->full)
         full_attn(m, L, kc, vc, n, pos);
     else
         linear_attn(m, li, n);
-    for (size_t i = 0; i < (size_t)n * Hd; i++)
-        m->x[i] += m->buf2[i];
-    for (int t = 0; t < n; t++)
-        rmsnorm(m->xn + (size_t)t * Hd, m->x + (size_t)t * Hd, (const float *)L->post_norm.data, Hd, m->eps, 1);
+    {
+        struct resnorm_job rj = {m, m->buf2, (const float *)L->post_norm.data, n};
+        par_run(m, resnorm_part, &rj);
+    }
     mlp(m, L, n);
-    for (size_t i = 0; i < (size_t)n * Hd; i++)
-        m->x[i] += m->buf2[i];
+    {
+        struct resnorm_job rj = {m, m->buf2, NULL, n};
+        par_run(m, resnorm_part, &rj);
+    }
 }
 
 int qw_forward_ex(qw_model *m, const int *tok, int n, int pos, int nlog, int ckpt_t) {

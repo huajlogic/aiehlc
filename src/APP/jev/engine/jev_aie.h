@@ -38,8 +38,24 @@ typedef struct {
     double (*now)(void);
     /* optional worker cores (qw_smp_run): the x quantization in parts, by token */
     void (*par)(void (*fn)(void *ctx, int part, int nparts), void *ctx);
+    /* optional, with ybuf2: the y scatter of launch i runs on the workers (post .. join) while the calling core
+     * drives launch i + 1 into the other y buffer (qw_smp_post / qw_smp_join) */
+    void (*post)(void (*fn)(void *ctx, int part, int nparts), void *ctx);
+    void (*join)(void);
+    float *ybuf2;
+    /* optional (__Runtime_set_prewait_hook): the pending scatter is posted from inside the launch, once its host
+     * side is done, instead of before it (started before, the workers' memory traffic slows the config writes) */
+    void (*prewait)(void (*fn)(void *), void *ctx);
+    int posted; /* the hook ran */
+    /* set by jev_aie_init when put_x is the identity (the plan streams x in its logical order): the tokens are
+     * quantized straight into xbuf, no put_x copy; nor a memset -- a token row past n keeps an old (finite) value
+     * whose y rows are never read */
+    int x_direct;
+    double prep_s, putx_s, scat_s; /* cpu_s split: x quantization, put_x + flush, exposed y scatter / join wait */
 } ja_ctx;
 
+/* after launch / put_x / xlog / xbuf are set: probes put_x with a word-tagged buffer, sets x_direct, zeroes xbuf */
+void jev_aie_init(ja_ctx *a, long x_bytes);
 void jev_matmul_aie(void *ctx, const qw_mat *w, const float *x, int n, float *y);
 
 #ifdef __cplusplus

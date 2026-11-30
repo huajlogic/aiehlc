@@ -21,6 +21,10 @@ int qw_smp_workers(void);
 /* Run fn(ctx, p, n) for p = 0 .. n - 1, n = workers + 1: part 0 on the caller, the rest on the workers. Returns
  * when all are done. */
 void qw_smp_run(qw_part_fn fn, void *ctx);
+/* Start fn(ctx, p, n) for p = 0 .. n - 1, n = workers, on the workers only, and return at once: the caller keeps
+ * working (e.g. drives an AIE launch) until qw_smp_join(). One job in flight at a time; 0 workers: runs here. */
+void qw_smp_post(qw_part_fn fn, void *ctx);
+void qw_smp_join(void);
 
 #ifdef __cplusplus
 }

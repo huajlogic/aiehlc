@@ -229,7 +229,11 @@ static void tramp(void *c, int part, int nparts) {
     j->fn(j->ctx, part, nparts);
 }
 
+static int s_posted;
+void qw_smp_join(void);
 void qw_smp_run(qw_part_fn fn, void *ctx) {
+    if (s_posted) /* a posted job still owns the workers' mailboxes */
+        qw_smp_join();
     const int n = s_workers + 1;
     struct qs_job j = {fn, ctx, 0};
     __asm__ volatile("mrs %0, fpcr" : "=r"(j.fpcr));
@@ -239,4 +243,26 @@ void qw_smp_run(qw_part_fn fn, void *ctx) {
     fn(ctx, 0, n);
     for (int w = 0; w < s_workers; w++)
         wait_done(w, 0);
+}
+
+static struct qs_job s_post_job;
+void qw_smp_post(qw_part_fn fn, void *ctx) {
+    if (s_posted)
+        qw_smp_join();
+    if (s_workers == 0) {
+        fn(ctx, 0, 1);
+        return;
+    }
+    s_post_job.fn = fn, s_post_job.ctx = ctx;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(s_post_job.fpcr));
+    for (int w = 0; w < s_workers; w++)
+        post(w, tramp, &s_post_job, w, s_workers);
+    s_posted = 1;
+}
+void qw_smp_join(void) {
+    if (!s_posted)
+        return;
+    for (int w = 0; w < s_workers; w++)
+        wait_done(w, 0);
+    s_posted = 0;
 }

@@ -80,6 +80,16 @@ static void emu_launch(int8_t *w, int8_t *x, int8_t *y) {
             }
     }
 }
+/* the pipelined path (ybuf2 + post / join), deferred: the posted scatter runs at join, i.e. AFTER the next launch
+ * wrote the other y buffer -- a wrong buffer pairing shows up as an error */
+static void (*g_pf)(void *, int, int);
+static void *g_pc;
+static void post_def(void (*fn)(void *, int, int), void *c) { g_pf = fn, g_pc = c; }
+static void join_def(void) {
+    if (g_pf)
+        g_pf(g_pc, 0, 1);
+    g_pf = NULL;
+}
 static long put_x(const int8_t *x, int8_t *dst) {
     aiehlc_plan_arrange(1, x, dst);
     return aiehlc_plan_bytes(1);
@@ -131,6 +141,8 @@ int main(int argc, char **argv) {
         a.launch = emu_launch, a.put_x = put_x;
         a.img_stride = (aiehlc_plan_bytes(0) + 16383) & ~16383L;
         a.xlog = malloc(JA_XLOG), a.xbuf = malloc(aiehlc_plan_bytes(1)), a.ybuf = malloc(JA_YB);
+        a.post = post_def, a.join = join_def, a.ybuf2 = malloc(JA_YB);
+        jev_aie_init(&a, aiehlc_plan_bytes(1));
         m.matmul = jev_matmul_aie, m.matmul_ctx = &a;
         const int nseq = argc > 6 ? atoi(argv[6]) : 1;
         size_t off = 0;
@@ -172,6 +184,10 @@ int main(int argc, char **argv) {
     a.launch = emu_launch, a.put_x = put_x;
     a.img_stride = (aiehlc_plan_bytes(0) + 16383) & ~16383L;
     a.xlog = malloc(JA_XLOG), a.xbuf = malloc(aiehlc_plan_bytes(1)), a.ybuf = malloc(JA_YB);
+    if (getenv("JA_DIRECT"))
+        jev_aie_init(&a, aiehlc_plan_bytes(1));
+    if (getenv("JA_PIPE"))
+        a.post = post_def, a.join = join_def, a.ybuf2 = malloc(JA_YB);
     jev_matmul_aie(&a, &wp, x, n, ya);
     double num = 0, den = 0, maxe = 0;
     for (size_t i = 0; i < (size_t)n * wd.rows; i++) {

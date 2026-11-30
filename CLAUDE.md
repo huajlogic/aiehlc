@@ -549,6 +549,14 @@ numbering (host vs kernel BD/lock ids, skill **kcowindownumbering**), > 32-tile 
 dispatch (16 KB PM) and `ACR_MAX_OPS`. Token rows (`JP_TR=1`: rows = token groups, w multicast per column, x held per row) reach 705 tok/s; with int8 + two row blocks per x pass + precomputed conversion in K halves (`JP_W8H/JP_W8PRE/JP_W8HC`) **923 tok/s (320 tokens in 0.799 ms, 6.72 TMAC/s)**. End to end on the board (prefill blob `tools/jev_prefill_blob.py`, `engine/jev_aie.c`, `board/jev_main.c -DJEV_PREFILL`): 26 tok/s at 107 tokens, now A78-bound; x must be `JP_X_HELD` and launch-ahead off (skill **planinputrewrite**). An int8 `mmul<8,8,8>` path (`JP_W8`, per-chunk
 conversion, power-of-two row scale) is GOLDEN PASS but fits only at M = 64. Wider than 8 columns needs the column gather (`-DJP_YCOL=1`), which hangs
 on the board (open). Skills **plancopyslots**, **aie2psfp32epilogue**.
+End to end (2026-11-29, palmyra-22): **145 tok/s** one candidate at a time (y double-buffered so the 6 worker
+A78s' scatter overlaps the next launch, NEON x quantization in place, `__Runtime_plan_go_ahead`, chunked DeltaNet
+`qw_model.dn_chunk`, attention as NEON GEMM tiles), and **409 candidate tok/s** on all 12 golden sequences with
+`jev_score_shared`: a question's 3 candidates share all but their last 22 tokens, so the prompt runs once and the
+suffixes run as one segmented forward (`qw_model.seg_n / seg_len`; bit-identical to prefix + suffix forwards). A
+runtime fix on the way: `__Runtime_dma_bd_config_multidim_ooo` rewrote a gather BD whole when only its address
+moved (skill **planlaunchmmio**). The head score amplifies rounding (1e-7 per layer -> up to 0.4): check per layer
+(`QW_DN_CHUNK_CHECK`, `QW_FA_CHECK`, `QW_CONV_CHECK`, `JEV_PREP_CHECK`), not by the score.
 
 ### Dataflow options on kernel-only kernels (`.depth` / `.resident` / `.tile`)
 

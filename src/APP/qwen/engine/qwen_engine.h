@@ -18,6 +18,7 @@ extern "C" {
 
 #define QW_MAX_SEG 8 /* blob segments */
 
+#define QW_DN_CHUNK_MAX 64
 typedef float qw_state_t; /* the DeltaNet recurrent state (fp16 storage measured slower on the A78) */
 
 typedef struct {
@@ -66,6 +67,7 @@ typedef struct {
     /* speculative decoding: tokens after ckpt_t of a forward update the DeltaNet state into the other bank
      * (qw_commit makes it live, qw_rollback drops it); the conv state is checkpointed by copy */
     float *conv_ckpt;
+    float *conv_seg; /* one layer's conv state at a segmented forward's start [conv channels][conv_k - 1] */
     int ckpt_t;
     /* what the tokens after ckpt_t did to each DeltaNet layer, to keep only the first j of them
      * (qw_commit_partial): [la layer][QW_MAX_SPEC] x (k: key dims, kv: value dims, sig / keep: v heads, in: conv
@@ -83,6 +85,11 @@ typedef struct {
     int mtp_pos_off; /* the MTP layer's position: the hidden's position + mtp_pos_off */
     int mtp_vocab;   /* the draft picks among token ids < mtp_vocab only (0: all): fewer lm_head rows per draft */
     int mtp_fill;    /* after an accepted draft, also enter the skipped (token, hidden) pair in the MTP's KV cache */
+    int dn_chunk;    /* > 0: a forward without speculation runs the DeltaNet heads chunked (that many tokens per chunk,
+                      * <= QW_DN_CHUNK_MAX; matmul-shaped, not bit-identical to the token recurrence); 0: recurrence */
+    int seg_n, seg_len; /* seg_n > 1: the forward's tokens are seg_n sequences of seg_len tokens, each continuing
+                         * the current state at the same position (shared-prefix candidates scored in one pass);
+                         * the state after such a forward is not meaningful. Needs dn_chunk > 0. */
     int no_lm;       /* skip lm_head in qw_forward_ex (decision models read only m->hid; saves its weight pass) */
     qw_matmul_fn matmul;
     void *matmul_ctx;

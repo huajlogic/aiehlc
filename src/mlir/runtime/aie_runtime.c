@@ -7262,6 +7262,16 @@ static struct {
     uint32_t hash;
 } s_bd_once[RT_BD_ONCE_MAX];
 static int s_bd_once_n;
+/* index over s_bd_once by (dev, col, row, kind, id): a linear scan of ~200 entries per BD call was ~2 us on the A78
+ * under load, x 164 shim BDs per launch on a 4 x 32 mesh (open addressing, slot + 1; entries are never removed) */
+#define RT_BD_ONCE_IDX 1024
+static uint16_t s_bd_once_idx[RT_BD_ONCE_IDX];
+static unsigned rt_bd_once_key(XAie_DevInst *dev, XAie_LocType t, uint8_t kind, uint8_t id) {
+    uint32_t k = ((uint32_t)t.Col << 24) ^ ((uint32_t)t.Row << 16) ^ ((uint32_t)kind << 8) ^ id;
+    k ^= (uint32_t)((uintptr_t)dev >> 4);
+    k *= 2654435761u;
+    return (k >> 22) & (RT_BD_ONCE_IDX - 1);
+}
 
 static unsigned g_rt_plan_launch; /* launches (calls of __Runtime_plan_setup, one per host call) */
 
@@ -7305,6 +7315,14 @@ static struct_kernel_group rt_plan_kg_store(XAie_DevInst *dev, struct_kernel_gro
 static int g_rt_plan_ahead = AIEHLC_PLAN_AHEAD;
 static int s_plan_go_credit;
 void __Runtime_plan_ahead(int launches) { g_rt_plan_ahead = launches < 1 ? 1 : launches > 32 ? 32 : launches; }
+/* The go locks alone ahead (0: follow __Runtime_plan_ahead): a core takes one go per launch and then waits for
+ * the launch's data, so its go's can be handed over for several launches at once even when the channel starts
+ * must stay per launch (an input rewritten in place between launches: a queued MemTile start would forward
+ * the old data). Also lets wait_io skip the input shims (the outputs cannot be in DDR before the inputs were
+ * taken). Each go is one MMIO write per core per launch -- 128 on a 4 x 32 mesh. */
+static int g_rt_plan_go_ahead;
+void __Runtime_plan_go_ahead(int launches) { g_rt_plan_go_ahead = launches < 0 ? 0 : launches > 15 ? 15 : launches; }
+static int rt_plan_go_n(void) { return g_rt_plan_go_ahead > 0 ? g_rt_plan_go_ahead : g_rt_plan_ahead; }
 /* 1: a later launch of the persistent kernel, handled (go locks released); 0: start the cores. */
 static int rt_plan_go(XAie_DevInst *dev, struct_kernel_group kg) {
     static XAie_DevInst *s_run_dev;
@@ -7320,7 +7338,7 @@ static int rt_plan_go(XAie_DevInst *dev, struct_kernel_group kg) {
         }
         unsigned long long tg = RT_PROF_TIC();
         /* a lock counts to 63: four times the channels' look-ahead (their start repeat count is the tighter field) */
-        const int go = g_rt_plan_ahead > 1 ? (g_rt_plan_ahead * 4 > 60 ? 60 : g_rt_plan_ahead * 4) : 1;
+        const int go = rt_plan_go_n() > 1 ? (rt_plan_go_n() * 4 > 60 ? 60 : rt_plan_go_n() * 4) : 1;
         for (uint32_t i = 0; i < kg.num_tiles; i++)
             if (__Runtime_is_aie_core_tile(kg.tiles[i]))
                 XAie_LockSetValue(dev, kg.tiles[i], XAie_LockInit((u8)g_rt_plan_go_lock, (s8)go));
@@ -7341,7 +7359,9 @@ static int rt_bd_once_seen(XAie_DevInst *dev, XAie_LocType t, uint8_t kind, uint
     if (!g_rt_plan_bd_once)
         return 0;
     int slot = -1;
-    for (int i = 0; i < s_bd_once_n; i++)
+    unsigned h = rt_bd_once_key(dev, t, kind, id);
+    for (; s_bd_once_idx[h]; h = (h + 1) & (RT_BD_ONCE_IDX - 1)) {
+        const int i = s_bd_once_idx[h] - 1;
         if (s_bd_once[i].dev == dev && s_bd_once[i].col == t.Col && s_bd_once[i].row == t.Row &&
             s_bd_once[i].kind == kind && s_bd_once[i].id == id) {
             if (s_bd_once[i].gen == g_partition_gen && s_bd_once[i].addr == addr && s_bd_once[i].hash == hash)
@@ -7354,10 +7374,12 @@ static int rt_bd_once_seen(XAie_DevInst *dev, XAie_LocType t, uint8_t kind, uint
             slot = i;
             break;
         }
+    }
     if (slot < 0) {
         if (s_bd_once_n >= RT_BD_ONCE_MAX)
             return 0;
         slot = s_bd_once_n++;
+        s_bd_once_idx[h] = (uint16_t)(slot + 1); /* h: the empty probe position the search stopped at */
     }
     s_bd_once[slot].dev = dev;
     s_bd_once[slot].gen = g_partition_gen;
@@ -7670,6 +7692,12 @@ XAie_DmaDesc __Runtime_dma_bd_config_multidim_ooo(XAie_DevInst *dev, XAie_LocTyp
         memset(&DmaInst, 0, sizeof(DmaInst));
     } else if (__aot_hit) {
         memset(&DmaInst, 0, sizeof(DmaInst));
+    } else if (__once_hit == 2 && __bd_is_shim(tile_type) && !rt_sb_in_window(dev, tile)) {
+        /* as __Runtime_dma_bd_config_multidim: only the address moved (an output written to alternating
+         * buffers) -- the address word, not the whole BD (a whole rewrite of the 128 gather BDs of a 4 x 32
+         * column-gathered output was ~0.5 ms per launch) */
+        memset(&DmaInst, 0, sizeof(DmaInst));
+        bd_rc = rt_seq_shim_bd_addr_update(dev, tile, (uint8_t)bd_id, dma_addr, s_bd_once_prev_addr);
     } else {
         rt_seq_bd_desc(dev, tile, dma_addr, &bd_args, &DmaInst);
         RT_SB_CALL(dev, tile, bd_rc, XAie_DmaWriteBd(dev, &DmaInst, tile, (uint8_t)bd_id));
@@ -9521,7 +9549,19 @@ static void rt_wait_io_timeout_dump(XAie_DevInst *dev) {
  * meaning both the start queue is empty and no BD is currently executing.
  * Reference: aeg_runtime_api.cpp waitDMAChannelTaskQueue / waitDMAChannelDone
  */
+/* one-shot: called at the launch's first wait_io, i.e. once the host side of the launch (BDs, starts, go) is
+ * done and the host only waits for the array -- work for other cores is best started here, not before: started
+ * earlier it competes with the launch's config writes (doc/plan/jev_palmyra.md, 2026-11-29) */
+static void (*s_prewait_fn)(void *);
+static void *s_prewait_ctx;
+void __Runtime_set_prewait_hook(void (*fn)(void *), void *ctx) { s_prewait_fn = fn, s_prewait_ctx = ctx; }
+
 void __Runtime_wait_io(XAie_DevInst *dev, struct_ioevent io_event) {
+    if (s_prewait_fn) {
+        void (*fn)(void *) = s_prewait_fn;
+        s_prewait_fn = NULL;
+        fn(s_prewait_ctx);
+    }
 #if AIEHLC_PROFILING
     /* M3.1.1 launch window A (aot-kco: startio comes from the control packet, no __Runtime_startio): no-op
      * unless pending, i.e. only before the launch's first wait_io's rt_sb_commit (off took A at startio) */
@@ -9539,7 +9579,7 @@ void __Runtime_wait_io(XAie_DevInst *dev, struct_ioevent io_event) {
      * cannot be before the cores took every input -- polling the input shims first is one register read
      * each (~372 ns), every launch. Launch 1 still waits on them (a broken input shows up there).
      * No register access on this path. */
-    if (g_rt_plan_go_lock >= 0 && g_rt_plan_launch > 1 && g_rt_plan_ahead > 1 && io_event.io.direction == DMA_MM2S &&
+    if (g_rt_plan_go_lock >= 0 && g_rt_plan_launch > 1 && rt_plan_go_n() > 1 && io_event.io.direction == DMA_MM2S &&
         __bd_is_shim(XAie_GetTileTypefromLoc(dev, io_event.io.tile_loc)))
         return;
     unsigned long long __wio_t0 = RT_PROF_TIC();

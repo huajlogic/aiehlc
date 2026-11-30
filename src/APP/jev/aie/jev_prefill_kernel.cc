@@ -27,6 +27,10 @@
 #ifndef JP_NO_KCO
 #pragma KERNELCONFIGOFFLOAD
 #endif
+#ifdef JP_SBC /* shim BDs, channel enables and the start queue over the control plane (control column 0) */
+#pragma control_plan_shim_bd_ctrl
+#pragma control_plan_dedicated_shim
+#endif
 #endif
 #ifdef JP_PERSISTENT
 #pragma persistent_kernel

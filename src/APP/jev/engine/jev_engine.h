@@ -26,6 +26,13 @@ typedef struct {
 int jev_score(qw_model *m, const jev_head *h, const int *tok, int n, float *score);
 
 /* softmax(scores / T) over one question's n candidates, in place */
+/* Score ns candidate sequences that share the first np tokens: the prefix runs once, then all the candidates'
+ * suffixes (equal length sl, ns x sl <= the model's batch) in ONE segmented forward (qw_model seg_n / seg_len;
+ * needs dn_chunk > 0). tok: the ns sequences back to back (each np + sl tokens). Returns 0, or -1 (unsupported:
+ * score them one by one). */
+int jev_score_shared(qw_model *m, const jev_head *h, const int *tok, int ns, int np, int sl, float *score);
+/* The longest prefix all ns sequences of length n (back to back in tok) share. */
+int jev_shared_prefix(const int *tok, int ns, int n);
 void jev_probs(const jev_head *h, float *scores, int n);
 
 #ifdef __cplusplus

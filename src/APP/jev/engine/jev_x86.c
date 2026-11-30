@@ -67,9 +67,12 @@ int main(int argc, char **argv) {
         fprintf(stderr, "qw_open: %s\n", err);
         return 1;
     }
+    if (getenv("JEV_DN_CHUNK")) /* the DeltaNet heads chunked (qwen_engine.c dn_heads_chunk_part) */
+        m.dn_chunk = atoi(getenv("JEV_DN_CHUNK"));
     if (getenv("JEV_NSEQ") && atoi(getenv("JEV_NSEQ")) < cnt) /* score only the first N sequences */
         cnt = atoi(getenv("JEV_NSEQ"));
     float *score = (float *)malloc(sizeof(float) * (size_t)cnt);
+    float *lasth = (float *)malloc(sizeof(float) * (size_t)cnt * JEV_HIDDEN); /* the one-by-one last hidden states */
     double maxd = 0, mincos = 1, t_all = 0;
     size_t off = 0;
     for (int i = 0; i < cnt; i++) {
@@ -81,6 +84,7 @@ int main(int argc, char **argv) {
         const double dt = now() - t0;
         t_all += dt;
         const float *h = m.hid + (size_t)((lens[i] - 1) % batch) * JEV_HIDDEN, *gh = ghid + (size_t)i * JEV_HIDDEN;
+        memcpy(lasth + (size_t)i * JEV_HIDDEN, h, sizeof(float) * JEV_HIDDEN);
         double dot = 0, na = 0, nb = 0;
         for (int k = 0; k < JEV_HIDDEN; k++)
             dot += (double)h[k] * gh[k], na += (double)h[k] * h[k], nb += (double)gh[k] * gh[k];
@@ -90,6 +94,46 @@ int main(int argc, char **argv) {
         printf("seq %2d len %5d score %8.4f golden %8.4f |d| %.4f hidden cos %.5f (%.2f s)\n", i, lens[i], score[i],
                gscore[i], d, cosv, dt);
         off += (size_t)lens[i];
+    }
+    if (getenv("JEV_SHARED")) { /* the same questions with the shared prefix run once (jev_score_shared) */
+        size_t o2 = 0;
+        const double t0 = now();
+        size_t nt2 = 0;
+        for (int q = 0; q + 3 <= cnt; q += 3) {
+            const int n = lens[q];
+            float s3[3];
+            const int np = jev_shared_prefix(toks + o2, 3, n);
+            if (lens[q + 1] != n || lens[q + 2] != n || jev_score_shared(&m, head, toks + o2, 3, np, n - np, s3)) {
+                fprintf(stderr, "question %d: shared scoring unsupported\n", q / 3);
+                return 1;
+            }
+            float sh[3][JEV_HIDDEN];
+            for (int k = 0; k < 3; k++)
+                memcpy(sh[k], m.hid + (size_t)((k + 1) * (n - np) - 1) * JEV_HIDDEN, sizeof sh[k]);
+            if (getenv("JEV_SPLITREF")) /* exact reference: each candidate as prefix forward + suffix forward */
+                for (int k = 0; k < 3; k++) {
+                    const int *tk = toks + o2 + (size_t)k * n;
+                    qw_reset(&m);
+                    for (int i = 0; i < np; i += batch)
+                        qw_forward_ex(&m, tk + i, np - i < batch ? np - i : batch, i, 1, -1);
+                    qw_forward_ex(&m, tk + np, n - np, np, 1, -1);
+                    const float *r = m.hid + (size_t)(n - np - 1) * JEV_HIDDEN;
+                    double md = 0;
+                    for (int i = 0; i < JEV_HIDDEN; i++)
+                        md = fabs(r[i] - sh[k][i]) > md ? fabs(r[i] - sh[k][i]) : md;
+                    printf("split reference seq %2d: max |hidden shared - split| = %.3g\n", q + k, md);
+                }
+            for (int k = 0; k < 3; k++) {
+                const float *a = sh[k], *b = lasth + (size_t)(q + k) * JEV_HIDDEN;
+                double dot = 0, na = 0, nb = 0;
+                for (int i = 0; i < JEV_HIDDEN; i++)
+                    dot += (double)a[i] * b[i], na += (double)a[i] * a[i], nb += (double)b[i] * b[i];
+                printf("shared seq %2d len %5d prefix %d score %8.4f (one by one %8.4f, d %.4f) hidden cos %.6f\n",
+                       q + k, n, np, s3[k], score[q + k], fabs(s3[k] - score[q + k]), dot / sqrt(na * nb));
+            }
+            o2 += (size_t)3 * n, nt2 += (size_t)3 * n;
+        }
+        printf("JEV X86 SHARED %zu candidate tokens in %.2f s, %.1f tok/s\n", nt2, now() - t0, nt2 / (now() - t0));
     }
     int same = 0, nq = cnt / 3;
     double maxp = 0;

@@ -134,3 +134,22 @@ activations resident in the MemTiles, every nonlinearity on the AIE, the A78 onl
 - Worker cores (qwen_smp, 6 workers): engine parts + x prep + y scatter (per-part ybuf invalidate) in parallel:
   **87 tok/s end to end** (6 golden sequences, 1,050 tokens in 12.04 s; scores bit-identical). Split: AIE 26 %,
   x prep / y scatter 36 %, rest 38 %. Launch 1.25 ms with launch-ahead off.
+- 2026-11-29, end to end 87 -> 145 tok/s (palmyra-22, 6 golden sequences, 1,050 tokens 12.04 -> 7.24 s), each step
+  measured on the board; scores rounding-level (per-layer checks, not the head score, are the correctness test --
+  the score amplifies 1e-7 differences to ~0.4):
+  y double-buffered so the workers' scatter overlaps the next launch; x quantized in place (`jev_aie_init` probes
+  that the plan's x arrange is the identity); NEON quantization in cache-line-owning units (verified byte-exact
+  on the board against the serial reference, `JEV_PREP_CHECK`); `__Runtime_plan_go_ahead(8)` (go locks ahead,
+  channel starts per launch); token-outer scatter + exact invalidation; chunked DeltaNet (`m->dn_chunk = 64`,
+  `dn_heads_chunk_part`, NEON 4 x 16 GEMM tiles, <= 5.4e-7 vs the recurrence, `QW_DN_CHUNK_CHECK`); attention
+  RoPE angles once per token + query heads grouped by KV head; DeltaNet l2norm parallel; and a runtime fix:
+  `__Runtime_dma_bd_config_multidim_ooo` had no address-only path, so the double-buffered y rewrote 128 gather BDs
+  whole every launch (host side 2.40 -> 1.13 s; skill planlaunchmmio). Split at 145 tok/s: launches 3.01 s (wait
+  1.89, host 1.13), x prep 0.35, scatter not hidden 0.38, engine 3.5 (dnheads 1.37, attn 0.43, dnconv 0.39, ab
+  0.31, mlpact 0.31). Not helping: full launch-ahead (wrong), BD-once hash index, pre-wait posting.
+  `control_plan_shim_bd_ctrl` is limited to 5 mesh columns (one control-shim BD per data column).
+- Shared prompt: a question's 3 candidates differ only in their last 22 tokens (prefix 85 / 221 / 621 / 1521).
+  `jev_score_shared`: the prefix once, then the 3 suffixes as ONE segmented forward (`qw_model.seg_n / seg_len`:
+  conv state restored per segment, DeltaNet heads on a per-segment copy of the state, attention rows
+  [0, pos) + the segment's own, RoPE at pos + t % seg_len). x86: hidden state bit-identical (max diff 0) to running
+  each candidate as prefix forward + suffix forward.

@@ -29,6 +29,21 @@ extern "C" long jev_prefill_put_x(const int8_t *x, int8_t *dst);
 extern "C" long jev_prefill_x_bytes(void);
 extern "C" long jev_prefill_w_bytes(void);
 void __Runtime_plan_ahead(int n);
+void __Runtime_plan_go_ahead(int n);
+void __Runtime_set_prewait_hook(void (*fn)(void *), void *ctx);
+void __Runtime_phase_cycles(unsigned long long *cyc, unsigned int *calls);
+void __Runtime_wait_io_cycles(unsigned long long *cycles, unsigned int *calls);
+void __Runtime_launch_words(unsigned long long *mmio_w, unsigned long long *cp_w, unsigned long long *ph_w,
+                            unsigned int *bd_n, unsigned int *rst_n, unsigned long long *miss);
+static unsigned long long pmc(void) {
+    unsigned long long v;
+    __asm__ volatile("mrs %0, pmccntr_el0" : "=r"(v));
+    return v;
+}
+#if defined(JEV_TSEG) || defined(JEV_TSEG2)
+extern "C" void jev_tprint(double hz); /* a host.cc with segment timers (debug) */
+#endif
+void __Runtime_host_split_wait_ticks(unsigned long long *ticks, unsigned int *calls);
 #endif
 #include "xil_cache.h"
 #include "xiltimer.h"
@@ -95,7 +110,15 @@ static int open_model(qw_model *m, qa_ctx *actx) {
     {
         /* every launch on its own: x is rewritten in place between launches, and launch-ahead credits let the
          * shim read the next launch's x before it is written (scores wrong, the self-test never saw it) */
-        __Runtime_plan_ahead(1);
+#ifndef JEV_AHEAD
+#define JEV_AHEAD 1
+#endif
+        __Runtime_plan_ahead(JEV_AHEAD);
+#ifndef JEV_GO_AHEAD
+#define JEV_GO_AHEAD 8
+#endif
+        /* the cores' go locks for several launches in one write (a go only lets a core wait for its data) */
+        __Runtime_plan_go_ahead(JEV_GO_AHEAD);
         p.launch = jev_prefill_launch;
         p.put_x = jev_prefill_put_x;
         p.img_stride = (jev_prefill_w_bytes() + 16383) & ~16383L;
@@ -104,17 +127,32 @@ static int open_model(qw_model *m, qa_ctx *actx) {
         p.ybuf = (float *)aligned_alloc(64, JA_YB);
         __Runtime_buffer_device_only(p.xbuf, jev_prefill_x_bytes());
         __Runtime_buffer_device_only(p.ybuf, JA_YB);
+#ifndef JEV_NOPIPE
+        p.ybuf2 = (float *)aligned_alloc(64, JA_YB);
+        __Runtime_buffer_device_only(p.ybuf2, JA_YB);
+#endif
         p.now = now_s;
+        jev_aie_init(&p, jev_prefill_x_bytes());
+        printf("JEV buffers xbuf %p ybuf %p ybuf2 %p\r\n", (void *)p.xbuf, (void *)p.ybuf, (void *)p.ybuf2);
+        printf("JEV x %s\r\n", p.x_direct ? "quantized in place (the plan streams x in its logical order)" : "put_x");
         m->matmul = jev_matmul_aie, m->matmul_ctx = &p;
 #if QW_WORKERS > 0 /* the other A78 clusters' cores: DeltaNet heads, a / b, MLP activation, the x quantization */
         {
             const int nw = qw_smp_init(QW_WORKERS);
             printf("JEV SMP %d worker core(s)\r\n", nw);
             if (nw > 0)
-                m->par = qw_smp_run, p.par = qw_smp_run;
+                m->par = qw_smp_run, p.par = qw_smp_run, p.post = qw_smp_post, p.join = qw_smp_join;
+#ifndef JEV_NOPREWAIT
+            p.prewait = __Runtime_set_prewait_hook;
+#endif
         }
 #endif
         m->now = now_s;
+#ifndef JEV_DN_CHUNK
+#define JEV_DN_CHUNK 64
+#endif
+        m->dn_chunk =
+            JEV_DN_CHUNK; /* the DeltaNet heads as chunk matrix products (qwen_engine.c dn_heads_chunk_part) */
         (void)actx;
         printf(
             "JEV model %d layers, hidden %d, blob %.2f GB, AIE prefill kernel (%d tokens per launch, image %ld B)\r\n",
@@ -150,18 +188,84 @@ int main(void) {
 #endif
     size_t off = 0, ntok = 0;
     const double t_all = now_s();
-    for (int i = 0; i < nseq; i++) {
+    const unsigned long long pc_all = pmc();
+#ifndef JEV_SHARED
+#define JEV_SHARED 1 /* a question's candidates share their prompt: run it once (jev_score_shared) */
+#endif
+    size_t computed = 0; /* tokens the model actually ran (the shared prefix once per question) */
+    for (int i = 0; i < nseq;) {
+        const int n = jev_lens[i];
+        if (JEV_SHARED && i + 3 <= nseq && jev_lens[i + 1] == n && jev_lens[i + 2] == n) {
+            float s3[3];
+            const double t0 = now_s();
+            const int np = jev_shared_prefix(jev_toks + off, 3, n);
+            const int rc = np > 0 && np < n ? jev_score_shared(&m, &JEV_HEAD, jev_toks + off, 3, np, n - np, s3) : -1;
+            if (rc == 0) {
+                const double dt = now_s() - t0;
+                for (int k = 0; k < 3; k++)
+                    printf("JEV S %d %d %.6f %.3f shared prefix %d\r\n", i + k, n, s3[k], dt / 3, np);
+                off += (size_t)3 * n, ntok += (size_t)3 * n, computed += (size_t)np + 3 * (size_t)(n - np), i += 3;
+                continue;
+            }
+        }
         float s = NAN;
         const double t0 = now_s();
-        const int rc = jev_score(&m, &JEV_HEAD, jev_toks + off, jev_lens[i], &s);
-        printf("JEV S %d %d %.6f %.3f%s\r\n", i, jev_lens[i], s, now_s() - t0, rc ? " FAIL" : "");
-        off += (size_t)jev_lens[i], ntok += (size_t)jev_lens[i];
+        const int rc = jev_score(&m, &JEV_HEAD, jev_toks + off, n, &s);
+        printf("JEV S %d %d %.6f %.3f%s\r\n", i, n, s, now_s() - t0, rc ? " FAIL" : "");
+        off += (size_t)n, ntok += (size_t)n, computed += (size_t)n, i++;
     }
     const double dt = now_s() - t_all;
     printf("JEV PERF %zu %.3f %.1f\r\n", ntok, dt, ntok / dt);
+    printf("JEV TOKENS %zu candidate tokens scored, %zu computed (%.1f computed tok/s)\r\n", ntok, computed,
+           computed / dt);
 #ifdef JEV_PREFILL
     printf("JEV AIE %ld launches, %.3f s in launches, %.3f s x prep / y scatter, %.3f s rest of the engine\r\n",
            p.launches, p.aie_s, p.cpu_s, dt - p.aie_s - p.cpu_s);
+    {
+        static const char *pn[QW_P_N] = {"matmul", "ab", "deltanet", "attn",   "mlpact",
+                                         "norm",   "lm", "dnconv",   "dnheads"};
+        printf("JEV PROF");
+        for (int k = 0; k < QW_P_N; k++)
+            printf(" %s %.3f", pn[k], m.prof[k]);
+        printf("\r\n");
+    }
+    {
+        unsigned long long wt = 0;
+        unsigned int wc = 0;
+        __Runtime_host_split_wait_ticks(&wt, &wc);
+        printf("JEV LAUNCH wait_io %.3f s in %u waits (%.1f us each); host side of the launches %.3f s\r\n",
+               (double)wt / COUNTS_PER_SECOND, wc, wc ? (double)wt / COUNTS_PER_SECOND / wc * 1e6 : 0.0,
+               p.aie_s - (double)wt / COUNTS_PER_SECOND);
+    }
+#ifdef JEV_PHASES /* a library built with aiehlc.sh --profiling: the launches' host phases */
+    {
+        const double hz = (double)(pmc() - pc_all) / (now_s() - t_all);
+        unsigned long long cyc[4], wcy, mm, cp, phw[4], miss;
+        unsigned int calls[4], wn, bdn, rstn;
+        __Runtime_phase_cycles(cyc, calls);
+        __Runtime_wait_io_cycles(&wcy, &wn);
+        __Runtime_launch_words(&mm, &cp, phw, &bdn, &rstn, &miss);
+        static const char *ph[4] = {"kload", "bdcfg", "coreen", "startio"};
+        printf("JEV PHASES (pmccntr %.0f MHz)", hz / 1e6);
+        for (int i = 0; i < 4; i++)
+            printf(" %s %.3f s / %u calls / %llu words", ph[i], cyc[i] / hz, calls[i], phw[i]);
+#ifdef JEV_TSEG
+        jev_tprint(hz);
+#endif
+        printf(" wait_io %.3f s / %u; mmio words %llu, ctrl-packet words %llu, bd %u\r\n", wcy / hz, wn, mm, cp, bdn);
+    }
+#endif
+#ifdef JEV_TSEG2 /* host.cc segment timers on the generic timer (debug) */
+    jev_tprint((double)COUNTS_PER_SECOND);
+#endif
+#ifdef JEV_PREP_CHECK
+    {
+        extern long jev_prep_mismatch, jev_prep_checked;
+        printf("JEV PREPCHECK %ld mismatches of %ld\r\n", jev_prep_mismatch, jev_prep_checked);
+    }
+#endif
+    printf("JEV CPU x quantize %.3f s, put_x + flush %.3f s, y scatter not hidden %.3f s (%s)\r\n", p.prep_s, p.putx_s,
+           p.scat_s, p.ybuf2 ? "scatter overlaps the next launch" : "serial");
 #endif
     return 0;
 }
