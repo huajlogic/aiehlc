@@ -9,7 +9,8 @@ description: Qwen full attention on the AIE (the qwen_gemv kernel's attention mo
 block's first scale area is `QT_MAGIC`, a launch is not a GEMV but 512 cache slots of full attention
 (`softmax(q . K) V`, 16 heads x up to 4 query tokens, 2 cores per head). Host side: `engine/qwen_attn_aie.c`
 (`qt_put` keeps an int8 copy of the K / V cache in the launch's DDR layout, `qt_attend` runs the launches),
-hooked into the engine through `m->attn_sync / attn_run / attn_min`, enabled by `-D QW_ATTN_AIE` (4 x 8 mesh).
+hooked into the engine through `m->attn_sync / attn_run / attn_min`, enabled by `-D QW_ATTN_AIE` (4 x 8 mesh; `board/qwen_deploy.sh` prints the chat command with it by default,
+`--nattn-aie` / `NATTN_AIE=1` keeps the attention on the APU).
 The plan (`aiehlc_plan.h`) does not change, so the weight blob is reused.
 
 ## Traps (each one hit)

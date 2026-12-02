@@ -33,6 +33,8 @@ and, for 4 x 8, the shim columns and DDR zones), converts the weights to that li
 prints the chat server's command line. The mesh is a property of the library, and the blob follows the library's
 plan: each mesh keeps its own library and ~5 GB blob under `$WORK`, the board's DDR holds one of them, and
 switching is one more run of the script (~2 minutes when both exist). Both meshes run on the board's default PDI.
+The printed chat command puts the full attention on the AIE (`--define QW_ATTN_AIE`) on the 4 x 8 mesh by default;
+`--nattn-aie` (or `NATTN_AIE=1`) keeps it on the APU (A78 cores), and the 4 x 4 mesh always does.
 
 | | |
 |---|---|
@@ -282,4 +284,5 @@ The whole model, 127 generated tokens after a prompt of that length, palmyra-23,
 
 At a short context there is nothing to gain: attention is under 2 % of the time there. Build: add
 `engine/qwen_attn_aie.c` and the library directory (for `aiehlc_plan.h`) to the app, `-D QW_ATTN_AIE -D QW_CTX=4096`;
-the chat page: `qwen_web.py ... --define QW_ATTN_AIE`. Skill: **qwenattentionaie**.
+the chat page: `qwen_web.py ... --define QW_ATTN_AIE`, which `board/qwen_deploy.sh` prints by default on the 4 x 8
+mesh (`--nattn-aie` keeps the attention on the APU). Skill: **qwenattentionaie**.

@@ -7,7 +7,12 @@
 # put them on the board, and print the chat server's command line.
 #
 #   bash src/APP/qwen/board/qwen_deploy.sh --model <model dir> --work <dir> --board palmyra-14 --host gomphus12 \
-#        [--mesh 4x8|4x4] [--lm-order lm_order.npy] [--no-load] [--bootstrap]
+#        [--mesh 4x8|4x4] [--lm-order lm_order.npy] [--no-load] [--bootstrap] [--nattn-aie]
+#
+#   --nattn-aie           keep the full attention on the APU (A78 cores). Default on the 4 x 8 mesh: the attention
+#                         heads run on the AIE (-D QW_ATTN_AIE, from 192 cached slots; not token-identical to the
+#                         fp32 attention, 2 % rms). The 4 x 4 mesh always keeps it on the APU (the AIE attention
+#                         needs two cores per head). NATTN_AIE=1 in the environment does the same as the option.
 #
 #   --bootstrap           boot the board again first (with BOOT_IMAGE when it is set, else the board's default PDI)
 #
@@ -26,7 +31,7 @@
 # one blob, so switching the mesh means running this again (the library and the blob are reused when they are
 # up to date; the load takes ~2 minutes). Run from the repository root; never two aiehlc.sh at once.
 set -uo pipefail
-MESH=4x8 MODEL="" WORK="" BOARD=palmyra-14 HOST=gomphus12 LMORDER="" LOAD=1 BOOT=0
+MESH=4x8 MODEL="" WORK="" BOARD=palmyra-14 HOST=gomphus12 LMORDER="" LOAD=1 BOOT=0 NATTN=${NATTN_AIE:-0}
 while [ $# -gt 0 ]; do
     case "$1" in
     --mesh) MESH=$2; shift 2 ;;
@@ -37,6 +42,7 @@ while [ $# -gt 0 ]; do
     --lm-order) LMORDER=$2; shift 2 ;;
     --no-load) LOAD=0; shift ;;
     --bootstrap) BOOT=1; shift ;;
+    --nattn-aie) NATTN=1; shift ;;
     *) echo "qwen_deploy.sh: unknown option $1" >&2; exit 2 ;;
     esac
 done
@@ -49,12 +55,12 @@ case "$MESH" in
 4x8)
     export AIEHLC_PALMYRA_COLS=36 AIEHLC_PLAN_SHIM_COLS="1,2,3,4,5,0,14,16" AIEHLC_PLAN_DDR_ZONES="4096:0,1,0,3,3,1,2,2"
     DEFS="-DQG_PERSISTENT=1 -DQG_MR=4 -DQG_MC=8 -DQG_PCOL=0 -DQG_PCOL_END=16"
-    GROUP=4 SHIM="1,2,3,4,5,0,14,16" PEAK=35
+    GROUP=4 SHIM="1,2,3,4,5,0,14,16" PEAK=35 ATTN=1
     ;;
 4x4)
     unset AIEHLC_PALMYRA_COLS AIEHLC_PLAN_SHIM_COLS AIEHLC_PLAN_DDR_ZONES
     DEFS="-DQG_PERSISTENT=1"
-    GROUP=1 SHIM="" PEAK=26
+    GROUP=1 SHIM="" PEAK=26 ATTN=0
     ;;
 *) echo "qwen_deploy.sh: --mesh 4x8 or 4x4" >&2; exit 2 ;;
 esac
@@ -100,6 +106,12 @@ if [ "$LOAD" = 1 ]; then
     python3 src/APP/qwen/board/qwen_board.py load "$LOADERS" --board "$BOARD" --host "$HOST" | tee "$WORK/load_$MESH.log"
     grep -q '^FAIL' "$WORK/load_$MESH.log" && { echo "[qwen_deploy] the load FAILED" >&2; exit 1; }
 fi
-echo "[qwen_deploy] done. The chat page for this mesh:"
+# the full attention: on the AIE by default (4 x 8), on the APU with --nattn-aie / NATTN_AIE=1 or on 4 x 4
+if [ "$NATTN" != 0 ] || [ "$ATTN" = 0 ]; then
+    ATTNDEF="" ATTNWHERE="APU (A78 cores)"
+else
+    ATTNDEF=" --define QW_ATTN_AIE" ATTNWHERE="AIE (QW_ATTN_AIE; --nattn-aie keeps it on the APU)"
+fi
+echo "[qwen_deploy] done. Full attention on the $ATTNWHERE. The chat page for this mesh:"
 echo "  python3 src/APP/qwen/web/qwen_web.py --model $MODEL --lib $LIB --board $BOARD --host $HOST --port 8101 \\"
-echo "          --mesh $MESH --shim-cols \"$SHIM\" --ddr-peak $PEAK"
+echo "          --mesh $MESH --shim-cols \"$SHIM\" --ddr-peak $PEAK$ATTNDEF"
