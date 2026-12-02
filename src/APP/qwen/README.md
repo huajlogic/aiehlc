@@ -199,6 +199,64 @@ then `qwen_board.py elf` on `board/qwen_main.c` + the engine sources with
 first), linked with `--obj $LIB/libqwen_gemv_lib.a -L $LIB -l xaienginea78`, and run with
 `apppaltest.py --netload`.
 
+## Compile options
+
+Three places take options: the deploy script (what it builds and the chat command it prints), the AIE library
+(`AIEHLC_DEFINES` / `AIEHLC_*` when `aiehlc.sh` builds `aie/qwen_gemv_lib.cc`), and the board app (`-D` to
+`qwen_board.py elf`, or `qwen_web.py --define NAME[=VALUE]`, repeatable, for every question the page runs).
+
+**`board/qwen_deploy.sh`**
+
+| option | default | what |
+|---|---|---|
+| `--mesh 4x8` / `4x4` | `4x8` | the library's mesh and its presets (below); each mesh has its own library and blob under `--work` |
+| `--nattn-aie` (or `NATTN_AIE=1`) | off | keep the full attention on the APU. By default the printed chat command has `--define QW_ATTN_AIE` on 4 x 8; 4 x 4 always keeps attention on the APU |
+| `--lm-order FILE` | none | the frequency order of the vocabulary for the draft / verify short lists (`qwen_draftvocab.py`) |
+| `--no-load` | load | build and convert only, do not put the blob on the board |
+| `--bootstrap` | off | boot the board again first (`BOOT_IMAGE` when set, else the default PDI) |
+| `--model`, `--work`, `--board`, `--host` | -, -, `palmyra-14`, `gomphus12` | model dir, work dir, farm board and its host |
+
+**AIE library** (`aie/qwen_gemv_kernel.cc`; `qwen_deploy.sh` sets them per mesh):
+
+| option | 4 x 8 preset | 4 x 4 preset | what |
+|---|---|---|---|
+| `QG_PERSISTENT` | 1 | 1 | persistent kernel (`#pragma persistent_kernel`): the kernel is loaded once, each launch only re-arms the shims |
+| `QG_MR` x `QG_MC` | 4 x 8 | 4 x 4 (default) | the core mesh |
+| `QG_PCOL` / `QG_PCOL_END` | 0 / 16 | 2 / `QG_PCOL + QG_MC` (default) | the partition's first / last column (wider than the mesh when w is read through other columns' shims) |
+| `QG_U`, `QG_K` | derived, 4096 | derived, 4096 | row blocks per core (256 / cores); K of one launch = the hidden size |
+| `AIEHLC_PALMYRA_COLS`, `AIEHLC_PLAN_SHIM_COLS`, `AIEHLC_PLAN_DDR_ZONES` | 36, `1,2,3,4,5,0,14,16`, `4096:0,1,0,3,3,1,2,2` | unset | 8 shim columns placed by DRAM channel, the weights page-interleaved per column (skill **planddrzones**) |
+| `QG_NOCOMPUTE`, `QG_EPI2` | off | off | diagnostics only: data movement without math; another rounding order (tokens can differ) |
+
+The attention mode (`QT_*`) is always in the kernel; the app decides whether it is used (`QW_ATTN_AIE`).
+
+**Board app** (`board/qwen_main.c` + `engine/`; "page" = what `qwen_web.py` always passes):
+
+| option | default | what |
+|---|---|---|
+| `QW_AIE` | off (page: on) | weight matmuls on the AIE (link `libqwen_gemv_lib.a`) |
+| `QW_A78` | off | weight matmuls on the seven A78 cores instead (`a78/`, needs the 4 x 4 blob); `QW_A78_COLS` (4) token columns per pass, `QW_A78_CHECK` / `QW_A78_VERIFY` compare with the reference |
+| `QW_ATTN_AIE` | off (deploy's chat command on 4 x 8: on) | full attention on the AIE; needs `QW_AIE`, the 4 x 8 library, `engine/qwen_attn_aie.c` and the library dir on the include path (`aiehlc_plan.h`) |
+| `QW_ATTN_MIN` | 192 | cache slots from which a pass's attention goes to the AIE (below: the A78) |
+| `QW_ATTN_BASE` | `0x940000000` | DDR for the int8 K / V cache in launch layout (641 MB above the blob) |
+| `QW_ATTN_CHECK`, `QW_ATTN_REF`, `QW_ATTN_BENCH` | off | error against fp32; the kernel's arithmetic on the CPU; one layer A78 vs AIE over the context, then stop |
+| `QW_EXACT` | 0 | 1: the exact greedy decoder (`QW_LM_ROWS` 0, no near-tie acceptance, attention in fp32 on the A78); the page's "exact" box / `--exact` does it per run |
+| `QW_LM_ROWS` | 98304 | verify lm_head on the first rows of the frequency order (not exact); 0: the whole vocabulary |
+| `QW_ACCEPT_MARGIN` | 1.0 | accept a draft within this many logits of the best token (not exact); 0: only the best |
+| `QW_SPEC` | 1 | MTP speculative decoding on / off |
+| `QW_MTP_K` | 2 | drafts per step |
+| `QW_MTP_ADAPT` | 3 | a third draft after this many fully accepted passes in a row (0: never) |
+| `QW_MTP_VOCAB` | 49152 | the draft's vocabulary (first rows of the frequency order) |
+| `QW_BRANCH` | 1 | the first draft's second choice as a branch token in the pass's spare column |
+| `QW_CTX` | 2048 (page: 4096) | context (prompt + answer) the app is built for |
+| `QW_BATCH` | 32 | tokens per prefill pass |
+| `QW_WORKERS` | 6 | worker A78 cores for the CPU parts (0: one core) |
+| `QW_SEGS` | `0x50000000000ULL,...` (page: `0x800000000ULL,0x870000000ULL,0x8E0000000ULL`) | where the blob's segments are in DDR |
+| `QW_VERIFY` | 1 (page: 0) | check the blob's checksums before running |
+| `QW_STREAM`, `QW_PROMPT_EXTERN` | off (page: on) | one console line per token; the prompt in its own object (one per question) |
+| `QW_NVME_LBA` | off | read the blob from the board's NVMe drive at that LBA (`src/tool/nvme`) |
+| `QW_ALT_BASE`, `QW_ALT_COLS` | off | a second blob copy behind other memory controllers, read by the shim columns in the mask (VEK385 rev B) |
+| `QW_CHECK` | off | self-test: one launch on random data, then layer 0's qkvz AIE vs CPU |
+
 ## Traps
 
 - **Rebuild the library with a current `hostcompile.sh`.** The generated host.cc references `routing` only
