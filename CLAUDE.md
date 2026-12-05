@@ -646,6 +646,17 @@ the plan when the stand-in windows are too small -- each only where a build used
 byte-identical). The Qwen GEMV written without workarounds runs bit-exact at the same 0.345 ms; skill
 **naturalkernelplan**.
 
+### llvm-aie as the kernel compiler (`--use-llvm-aie`)
+
+`aiehlc.sh --use-llvm-aie` compiles `kernel.cc` with llvm-aie (Peano clang + lld) instead of chess; gemm_plan
+on VEK385: **85.3-85.5 %** (chess 87.0 %, unpatched llvm-aie 54.8 %), GOLDEN PASS, kernel compile 7.4 s vs ~130 s.
+Toolchain: `script/build_llvm_aie.sh` (nightly `f09f544d` + `thirdparty/llvm-aie-patches/0001`: accumulator-chain
+register hints in `AIE2PSRegisterInfo`), `LLVM_AIE_PATH`. The lld script comes from the bcf
+(`script/bcf2ldscript.py`; the aie2ps stack grows up); TM writes use `write_tm` (`kernel_tm.h`); the plan runtime
+uses object-based buffer pointers, per-core tables and pointer-coupled locks under llvm-aie only
+(`aie_block_io_plan.h`) -- the chess `kernel.cc` is unchanged. Design + measured steps
+**[doc/design/llvm_aie_kernel_compiler.md](doc/design/llvm_aie_kernel_compiler.md)**; skill **llvmaiekernel**.
+
 ### HIP / C GEMMs -> kernel-only programs (`hip2aie`)
 
 `src/frontend/hip2aie/` translates a ROCm HIP GEMM (up to MFMA kernels) or a scalar C GEMM into an aiehlc
@@ -1162,7 +1173,7 @@ Read the matching skill when the task fits:
 | Sim build (`pr_sim_test.sh`, `-D__AIESIM__`) fails in aie_runtime.c with "use of undeclared identifier" while the HW build is fine | aiesimguardedsymbol |
 | `bash script/docker.sh` shell starts in an empty root-owned dir, no repo files, `Permission denied` on every write (checkout outside /proj and /scratch) | dockerworkdirmount |
 | Build fails on missing snap cmake / libz.so / ZLIB::ZLIB; fast single-file compile check | mlirbuildsandbox |
-| `aiehlc.sh` rebuild caches: `alib up to date` / `alib needs a rebuild`, `KOBJ cache hit/store`, `object cache ... reused`; suspect a stale kernel or library, force a rebuild (`--rebuild-alib`, `HOSTCOMPILE_KERNEL_REBUILD=1`) or turn a cache off | aiehlcbuildcache |
+| `aiehlc.sh` rebuild caches: `alib up to date` / `alib needs a rebuild`, `KOBJ cache hit/store`, `object cache ... reused`; suspect a stale kernel or library, force a rebuild (`--rebuild-alib`, `HOSTCOMPILE_KERNEL_REBUILD=1`) or turn a cache off; kernel trace `trace reused from` / `fast trace`, `--release` | aiehlcbuildcache |
 | `fatal error: host_ctrlpkt.h: No such file or directory` right after `[hostcompile] KOBJ cache hit` (AOT control-packet build; first build passed) | kobjctrlpktheader |
 | `aiehlc.sh` hangs at `waiting for alib lock .../.aiehlc_alib.lock` with no other build running (a shell that sourced an older aiehlc.sh still holds the flock fd) | alibflocklease |
 | Declarative conv2d (`aie::Conv2d`/`aie::Mapping`): `[ConvAutoTile] ERROR`, `MESH_ROW` unresolved, OFM chunked `numRounds=2 bufferSize=4096`, `M-tile mismatch` with `tile(OW, OW)`, tuning d1/d2/d3 (`AIEHLC_CONV_TUNE`, `frontend.convtune`) | convautotile |
@@ -1237,6 +1248,7 @@ Read the matching skill when the task fits:
 | AIE kernel: +1 errors / constant garbage right after ADDING a code path; statics above `DM_stack` overwritten | aiecorestackoverflow |
 | Kernel cycle counters around `acquire_greater_equal` read ~2 cycles; measuring AIE clock | aiecoretimerlock |
 | int8 `aie::mmul` kernel below ~92 % of the core peak though its loop issues one VMAC per cycle; 2x2 vs 2x4 blocking, K per accumulator group, resident operand size limit, klog CYC efficiency | coremacpeak |
+| Kernel built with llvm-aie (`--use-llvm-aie`, `LLVM_AIE_PATH`): silently built with chess, no `main.ld.script`, KCO DMA never starts, llvm-aie kernel far slower than chess, rebuilding the patched llvm-aie | llvmaiekernel |
 | Where a kernel's missing % of peak goes: per-core loss table (VMAC / other instr / memory stall / lock stall / host launch) from core counters (`perftest/gemm90/` patches: `__Runtime_core_loss_arm/read`, gemm_plan `--define GP_LOSS=1`, `losstable.py`); lock stall or active larger than the launch | coreloss |
 | Translate a HIP / C GEMM to an aiehlc kernel-only program (`python -m frontend.hip2aie translate`); `not a GEMM`, `no launch of`, `--level scalar needs a per-output scalar body`, `hipemu: deadlock`, a trace with no accesses | hip2aie |
 | HIP prefetch / double-buffered version slower than single-buffered on the MI210; `s_waitcnt vmcnt(0)` before every `global_load`, a runtime guard around cooperative tile loads | hipguardserialize |
@@ -1279,7 +1291,13 @@ to reload the MCP server.
 - **[script/verify_env.sh](script/verify_env.sh)** — validate Vitis, LLVM, toolchain, board vars before build
 - **[script/hostcompile.sh](script/hostcompile.sh)** — kernel build via `compile_one_kernel()` → `kc.sh`; do not restore deleted `compile_kernel.sh` (skill: hostcompile-entrypoint). `compile_one_kernel` reuses `build/kernel.o` when `build/kernel.stamp` (sha256 of `kernel.cc`, `aieml.bcf`, `aieml.prx`, `kc.sh` + func/version/platform/llvm/debug knobs) matches -- aiekernel's install re-runs this script after editing only `host.cc` and used to recompile the identical kernel (~30 s per `offload`); `HOSTCOMPILE_KERNEL_REBUILD=1` forces it. Picks `HOST_ENTRY_KIND` from the generated `host.cc`: `int main()` / `void main()` link an ELF, **no main() archives `lib<app>.a`** instead (skill: hostlibrarymode). That archive's `host.o` member has `routing.o` merged in (`ld -r`): the generated host.cc references `routing` only weakly, and a weak reference never pulls an archive member, so the consumer used to link without routes and hang (skill: aiehlclibraryrouting). The `return;`→`return 0;` fixup is main-only — it rewrites the *first* `return;` in the file and corrupts `host_canonicalized` if applied without a main.
 - **`script/hooks/pre-push`** (install: `bash script/install_git_hooks.sh`, also run by `source script/setup.sh`) — blocks `git push` unless `script/ci/check_opensource.py --all` (license headers + English-only text) passes on each pushed commit tip, checked in a throw-away detached worktree (so uncommitted fixes neither hide nor cause a violation; ~12 s). `--no-verify` bypasses it; the server-side gate is `.github/workflows/opensource-check.yml` as a required check.
-- **Rebuild caches (default ON; skill aiehlcbuildcache)** — a plain rerun of `aiehlc.sh` on an unchanged source went 94 s → 5.5 s (simplematmul2, `main.elf` byte-identical). Three layers, each keyed on content: **alib** (`aiehlc_alib_ensure`: skips `build_hw_lib` when `alib/.aiehlc_libcache_key` matches -- aie-rt tree, BSP, toolchain, flags, `AIE_GEN`, the recipe; flock SHARED to use, exclusive to rebuild; `--rebuild-alib`); **kernel .o** (`hostcompile.sh` KOBJ cache, `~/.cache/aiehlc/kobj`, key includes every file `kernel.cc` `#include`s via host `g++ -M -MG` -- the user kernel body `matmul.cc`/`conv2d.cc` can change while `kernel.cc` stays byte-identical; `AIEHLC_KOBJ_CACHE=off`); **host objects** (ccache-style `-E -P` key, `~/.cache/aiehlc/hobj`, off for `-g`; `HOSTCOMPILE_OBJ_CACHE=off`). A miss rebuilds alib with `-j` and without the unused x86 aie-rt build (~23 s → ~3 s).
+- **Rebuild caches (default ON; skill aiehlcbuildcache)** — a plain rerun of `aiehlc.sh` on an unchanged source went 94 s → 5.5 s (simplematmul2, `main.elf` byte-identical). Three layers, each keyed on content: **alib** (`aiehlc_alib_ensure`: skips `build_hw_lib` when `alib/.aiehlc_libcache_key` matches -- aie-rt tree, BSP, toolchain, flags, `AIE_GEN`, the recipe; flock SHARED to use, exclusive to rebuild; `--rebuild-alib`); **kernel .o** (`hostcompile.sh` KOBJ cache, `~/.cache/aiehlc/kobj`, key includes every file `kernel.cc` `#include`s via host `g++ -M -MG` -- the user kernel body `matmul.cc`/`conv2d.cc` can change while `kernel.cc` stays byte-identical; `AIEHLC_KOBJ_CACHE=off`); **host objects** (ccache-style `-E -P` key, `~/.cache/aiehlc/hobj`, off for `-g`; `HOSTCOMPILE_OBJ_CACHE=off`). A miss rebuilds alib with `-j` and without the unused x86 aie-rt build (~23 s → ~3 s). **Kernel trace** (`kernel_trace.cpp`, the x86 run of a kernel-only kernel that the DMA is derived from):
+both inputs run in parallel; successful traces cached by the preprocessed harness (`~/.cache/aiehlc/trace`,
+`AIEHLC_TRACE_CACHE=off|<dir>`); compiled `-O1 -g1`; and the emulated `aie::mmul` / `aie::mac` skip their
+arithmetic by default (`AIEHLC_EMU_NOCOMPUTE`; loads still run, scalar C arithmetic still runs). gemm_plan:
+trace compile 16.6 → 2.4 s, each run 21.3 → 2.9 s, trace and every generated file byte-identical. Skipping the
+arithmetic hides only a load / store schedule that depends on *computed* values (both inputs then compute the
+same): `aiehlc.sh --release` (`AIEHLC_TRACE_FULL=1`) runs the full trace -- use it for a new kernel and sign-off.
 - **[script/aiehlc.sh](script/aiehlc.sh)** — `--platform sim` is build-only; launch sim separately via `runsim.sh` or debug UI **Run** (skills: sim-build-run-separation, raw-xaie-sim-debug-bundle)
 - **`include/bspcompat/`** — shims for standalone-BSP headers present only on the armclang branch (`thirdparty/alib/include/` is a flattened copy of *one* BSP, picked by `--aie-version`, wiped every run, gitignored). `aiehlc.sh` appends `-I${AIEHLC_DIR}/include/bspcompat` **last** in `AIEHLC_ARGS` so the real Gen5 header still wins — add it to the **front-end only**, never to the host/kernel compiles. Details and the related `AIE_GEN > 2` XTime gate: skill **bspheadergen2**.
 - **`script/perf/macloop.py old/kernel.lst new/kernel.lst`** — did the MAC loop change? Compares the VMAC blocks of two kernel listings by their vector instructions bundle by bundle (NOPs and the scalar address arithmetic, which chess reschedules on every rebuild, are reported, not counted); use it instead of bundle counts.

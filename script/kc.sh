@@ -437,7 +437,7 @@ KERNEL_LOG_INCLUDE_LLVM="-include ${AIEHLC_ROOT_DIR}/src/mlir/runtime/kernel_log
 LLVM_AIE_EXTRA_H="${AIEHLC_ROOT_DIR}/thirdparty/llvm-aie-extra.h"
 compiler_flags_llvm_aie_aie="-include ${LLVM_AIE_EXTRA_H} $KERNEL_LOG_INCLUDE_LLVM -Wno-unknown-attributes -Wno-macro-redefined -O2 -std=c++20 --target=aie2-none-unknown-elf -D__AIECC__ -D__AIENGINE__ -D__AIE_ARCH__=10 -D__AIEARCH=10 -D_LIBCPP_HAS_NO_THREADS -D__LOCK_FENCE_MODE__=0 -DAIE_OPTION_SCALAR_FLOAT_ON_VECTOR $LLVM_AIE_INCLUDE_PATH $INCLUDE_PATH"
 compiler_flags_llvm_aie_aieml="-include ${LLVM_AIE_EXTRA_H} $KERNEL_LOG_INCLUDE_LLVM -Wno-unknown-attributes -Wno-macro-redefined -O2 -std=c++20 --target=aie2-none-unknown-elf -D__AIECC__ -D__AIENGINE__ -D__AIE_ARCH__=20 -D__AIEARCH=20 -D_LIBCPP_HAS_NO_THREADS -D__LOCK_FENCE_MODE__=0 -DAIE_OPTION_SCALAR_FLOAT_ON_VECTOR -DAIE2_FP32_EMULATION_ACCURACY_FAST $LLVM_AIE_INCLUDE_PATH $INCLUDE_PATH"
-compiler_flags_llvm_aie_aie2ps="-include ${LLVM_AIE_EXTRA_H} $KERNEL_LOG_INCLUDE_LLVM -Wno-unknown-attributes -Wno-macro-redefined -O2 -std=c++20 --target=aie2ps-none-unknown-elf -D__AIECC__ -D__AIENGINE__ -D__AIE_ARCH__=22 -D__AIEARCH=22 -D_LIBCPP_HAS_NO_THREADS -D__LOCK_FENCE_MODE__=0 -DAIE_OPTION_SCALAR_FLOAT_ON_VECTOR -DAIE2_FP32_EMULATION_ACCURACY_FAST $LLVM_AIE_INCLUDE_PATH $INCLUDE_PATH"
+compiler_flags_llvm_aie_aie2ps="-include ${LLVM_AIE_EXTRA_H} $KERNEL_LOG_INCLUDE_LLVM -Wno-unknown-attributes -Wno-macro-redefined -O2 ${AIEHLC_LLVM_AIE_FLAGS:-} -std=c++20 --target=aie2ps-none-unknown-elf -D__AIECC__ -D__AIENGINE__ -D__AIE_ARCH__=22 -D__AIEARCH=22 -D_LIBCPP_HAS_NO_THREADS -D__LOCK_FENCE_MODE__=0 -DAIE_OPTION_SCALAR_FLOAT_ON_VECTOR -DAIE2_FP32_EMULATION_ACCURACY_FAST $LLVM_AIE_INCLUDE_PATH $INCLUDE_PATH"
 
 # Select flags based on AIE version
 extra_chess_flag=""
@@ -619,12 +619,27 @@ else
         return 1
     fi
 
-    dbg_echo ${LLVM_AIE_PATH}/bin/clang++ $compiler_flags_llvm_aie_sel "$kernel_cc" -Wl,-T "$ld_script" -o "$output_dir/kernel"
-    ${LLVM_AIE_PATH}/bin/clang++ $compiler_flags_llvm_aie_sel "$kernel_cc" -Wl,-T "$ld_script" -o "$output_dir/kernel"
+    # The tiling pipeline writes the core memory layout only as a chess bridge file (aieml.bcf):
+    # derive the lld script from it, so the port buffers sit where the host / DMA program expect.
+    if [ ! -f "$ld_script" ]; then
+        _kbcf="$(dirname "$ld_script")/aieml.bcf"
+        if [ -f "$_kbcf" ]; then
+            echo "[kc.sh] llvm-aie: linker script from $(basename "$_kbcf") (script/bcf2ldscript.py)"
+            python3 "${AIEHLC_ROOT_DIR}/script/bcf2ldscript.py" "$_kbcf" -o "$ld_script" || return 1
+        fi
+    fi
+    # -fdata-sections: each fixed-address buffer is its own section, which the script places.
+    _llvm_sections="-ffunction-sections -fdata-sections"
+    dbg_echo ${LLVM_AIE_PATH}/bin/clang++ $compiler_flags_llvm_aie_sel $_llvm_sections "$kernel_cc" -Wl,-T "$ld_script" -Wl,-Map,"$output_dir/kernel.map" -o "$output_dir/kernel"
+    ${LLVM_AIE_PATH}/bin/clang++ $compiler_flags_llvm_aie_sel $_llvm_sections "$kernel_cc" -Wl,-T "$ld_script" -Wl,-Map,"$output_dir/kernel.map" -o "$output_dir/kernel"
     if [ $? -ne 0 ]; then
         echo "Error: llvm-aie clang++ compilation failed for $kernel_cc"
         return 1
     fi
+    # Program memory is 16 KB (the lld script's `program` region: an overflow is a link error). Print the
+    # headroom, since unrolling a hot loop multiplies its code -- a multi-mode kernel finds out here.
+    _ktext=$("${LLVM_AIE_PATH}/bin/llvm-size" -A "$output_dir/kernel" 2>/dev/null | awk '$1 ~ /^\.text/ {s += $2} END {print s + 0}')
+    echo "[kc.sh] llvm-aie: program memory ${_ktext} / 16384 B (.text), $((16384 - _ktext)) B free"
 
     # Same treatment as the chess path: this ELF is embedded and JTAG-downloaded
     # too, and a no-op when llvm-aie emitted no .debug_loc to begin with.

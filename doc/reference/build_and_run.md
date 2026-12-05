@@ -22,6 +22,10 @@ source ./script/setup.sh --bsp-use-git-repo=https://path/to/aie-rt.git
 source script/aiehlc.sh --use-llvm-aie --runtime-source-file example/other/multikernel.cc
 ```
 
+`LLVM_AIE_PATH` selects the toolchain (an error when it has no `bin/clang++`). For AIE2PS performance use the
+patched build: `script/build_llvm_aie.sh --prefix DIR --work LOCALDIR` then `export LLVM_AIE_PATH=DIR/llvm-aie`
+(gemm_plan 85.3-85.5 % of the VEK385 peak; `doc/design/llvm_aie_kernel_compiler.md`, skill `llvmaiekernel`).
+
 AIE2PS Compilation Support
 
 ```bash

@@ -9,6 +9,10 @@
 #define chess_copy(x) (x)
 #define chess_storage(...)
 #define chess_flatten_loop
+/* chess_memory_fence(): no fence exists in llvm-aie (inline asm and G_FENCE do not lower on
+   aie2ps). None is needed where chess needs one: llvm.aie2ps.acquire / release / read_tm /
+   write_tm carry no memory attributes, so LLVM orders every load / store around them (checked:
+   `st; rel` keeps the store before the release). */
 #define chess_memory_fence()
 
 #if !defined(__AIEARCH__) || __AIEARCH__ != 22

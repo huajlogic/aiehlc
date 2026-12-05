@@ -88,7 +88,21 @@
 /* AXI-MM -> core-processor-bus bias (arch doc Table 5-5). */
 #define TM_BASE_ADDR 0x80000
 
-#if defined(__AIENGINE__) && defined(__AIE_ARCH__) && (__AIE_ARCH__ >= 20)
+#if defined(__AIENGINE__) && defined(__AIE_ARCH__) && (__AIE_ARCH__ >= 20) && defined(__clang__) && !defined(__chess__)
+
+/*
+ * llvm-aie (Peano). chess_storage is an empty macro there (aiebase_chess.h), so
+ * the anchor below would be a plain DM variable and every TM_W would be a plain
+ * ST into data memory -- silently. llvm-aie instead exposes the processor-bus
+ * access as builtins (aie2psintrin.h read_tm / write_tm: the address is the
+ * biased core address, TM_BASE_ADDR + off).
+ */
+#define TM_W(off, val) write_tm((unsigned int)(val), (unsigned int)(off), TM_BASE_ADDR)
+#define TM_R(off) read_tm((unsigned int)(off), TM_BASE_ADDR)
+
+#define TM_SUPPORTED 1
+
+#elif defined(__AIENGINE__) && defined(__AIE_ARCH__) && (__AIE_ARCH__ >= 20)
 
 /*
  * The anchor. Gives the compiler an object in TM; every access derived from its

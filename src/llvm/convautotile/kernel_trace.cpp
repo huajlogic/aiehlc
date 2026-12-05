@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -522,11 +523,142 @@ std::vector<Event> parseTrace(const std::string &text) {
     return out;
 }
 
-// Compile + run the harness twice; fills events (run 1) and records errors.
 // The kernel source's directory: the harness includes the source's AIEHLC_KERNEL_PROLOGUE, whose
 // #includes ("gemm_plan_tile.h") resolve there, as they do for the core compile (worklocal copy).
 static std::string s_traceIncludeDir;
 
+// The trace mode. Default: AIEHLC_EMU_NOCOMPUTE -- the emulated mac() skips its arithmetic (the trace records
+// block operations, never accumulator values; operand loads still run). AIEHLC_TRACE_FULL=1 (aiehlc.sh
+// --release) emulates every MAC, so a kernel whose load / store schedule depends on computed values is
+// caught by the two-input comparison below (with the arithmetic skipped both inputs give the same values).
+static bool traceFull() {
+    const char *e = std::getenv("AIEHLC_TRACE_FULL");
+    return e && *e && std::string(e) != "0";
+}
+
+// Content cache of successful traces: AIEHLC_TRACE_CACHE=<dir> | off, default ~/.cache/aiehlc/trace.
+// Keyed on the preprocessed harness (kernel body, every header it includes, the emulator, the defines),
+// the compile flags and the run arguments, so any change that could change a trace misses.
+static std::string traceCacheDir() {
+    const char *e = std::getenv("AIEHLC_TRACE_CACHE");
+    if (e && *e)
+        return std::string(e) == "off" ? std::string() : std::string(e);
+    if (const char *x = std::getenv("XDG_CACHE_HOME"); x && *x)
+        return std::string(x) + "/aiehlc/trace";
+    if (const char *h = std::getenv("HOME"); h && *h)
+        return std::string(h) + "/.cache/aiehlc/trace";
+    return std::string();
+}
+
+// One traced run of the compiled harness; returns the shell exit code (124 / 137 = timeout).
+static int runTraceSeed(const std::string &dir, int seed, int rows, int cols, int pp, long limit) {
+    std::string s = std::to_string(seed);
+    std::string run = (limit > 0 ? "timeout -k 5 " + std::to_string(limit) + " " : std::string()) +
+                      "env ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 " + dir + "/h " + dir + "/trace" + s + ".txt " +
+                      std::to_string(rows) + " " + std::to_string(cols) + " " + s + " " + std::to_string(pp) + " > " +
+                      dir + "/run" + s + ".log 2>&1";
+    int rc = std::system(run.c_str());
+    return WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
+}
+
+// A failed traced run -> its diagnostic (timeout, ASan report or crash).
+static std::string traceRunError(const std::string &dir, int seed, int code, long limit, int rows, int cols,
+                                 const std::string &srcName) {
+    std::string trace = dir + "/trace" + std::to_string(seed) + ".txt";
+    if (limit > 0 && (code == 124 || code == 137)) { // timeout: TERM -> 124, KILL after -k -> 137
+        std::vector<Event> got = parseTrace(readAll(trace));
+        std::string last;
+        for (auto it = got.rbegin(); it != got.rend(); ++it)
+            if (it->line > 0) {
+                last = "; the last block operation it reached is at " + srcName + ":" + std::to_string(it->line) +
+                       " (core " + std::to_string(it->p0) + "," + std::to_string(it->p1) + ")";
+                break;
+            }
+        return "kernel analysis: the kernel did not finish within " + std::to_string(limit) +
+               " s when traced on x86 (" + std::to_string(rows) + "x" + std::to_string(cols) + " mesh, " +
+               std::to_string(got.size()) + " block operation(s) traced" + last +
+               ") -- most likely an endless loop in the kernel body, e.g. a loop whose condition "
+               "tests the wrong variable. Set AIEHLC_TRACE_TIMEOUT=<seconds> if the kernel is just slow on x86";
+    }
+    std::string asan = asanDiagnostic(readAll(dir + "/run" + std::to_string(seed) + ".log"), srcName);
+    if (!asan.empty())
+        return asan;
+    if (code != 0)
+        return "kernel analysis: the traced kernel crashed (exit " + std::to_string(code) + ")";
+    return std::string();
+}
+
+// Compile + run the harness for two inputs (in parallel), or reuse a cached pair of traces.
+static bool traceTwoRuns(const std::string &dir, const std::string &harness, const std::string &srcName, int rows,
+                         int cols, int pp, std::vector<std::vector<Event>> &runs, KernelTraceResult &r) {
+    {
+        std::ofstream f(dir + "/harness.cc");
+        f << harness;
+    }
+    const char *cxx = std::getenv("CXX");
+    bool full = traceFull();
+    std::string flags = std::string(" -std=c++20 -O1 -g1 -w -fsanitize=address -fno-omit-frame-pointer ") +
+                        (full ? "" : "-DAIEHLC_EMU_NOCOMPUTE ") + "-DAIEHLC_EMU_HEADER='\"" +
+                        std::string(AIEHLC_SOURCE_DIR) + "/src/mlir/runtime/aie_api_x86emu.h\"' " +
+                        (s_traceIncludeDir.empty() ? std::string() : "-I'" + s_traceIncludeDir + "' ");
+    std::string compiler = std::string(cxx && *cxx ? cxx : "g++");
+    long limit = 120;
+    if (const char *t = std::getenv("AIEHLC_TRACE_TIMEOUT"); t && *t)
+        limit = std::strtol(t, nullptr, 10);
+    r.notes.push_back(full ? "kernel analysis: full trace (every MAC emulated, --release)"
+                           : "kernel analysis: fast trace (MAC arithmetic skipped; --release / AIEHLC_TRACE_FULL=1 "
+                             "for the full trace that also catches a schedule depending on computed values)");
+    std::string cache = traceCacheDir(), key;
+    if (!cache.empty()) {
+        std::string args = "v1 " + std::to_string(rows) + " " + std::to_string(cols) + " " + std::to_string(pp) + " " +
+                           compiler + flags;
+        std::ofstream(dir + "/key.in") << args << "\n";
+        std::string kc = "{ cat " + dir + "/key.in; " + compiler + flags + "-E -P " + dir +
+                         "/harness.cc 2>/dev/null; } | sha256sum | cut -c1-64 > " + dir + "/key";
+        if (std::system(kc.c_str()) == 0)
+            key = trim(readAll(dir + "/key"));
+        if (key.size() == 64) {
+            std::string hit = cache + "/" + key;
+            std::string t1 = readAll(hit + "/trace1.txt"), t2 = readAll(hit + "/trace2.txt");
+            if (!t1.empty() && !t2.empty()) {
+                runs = {parseTrace(t1), parseTrace(t2)};
+                r.notes.push_back("kernel analysis: trace reused from " + hit);
+                return true;
+            }
+        }
+    }
+    std::string cc = compiler + flags + "-o " + dir + "/h " + dir + "/harness.cc > " + dir + "/cc.log 2>&1";
+    if (std::system(cc.c_str()) != 0) {
+        std::string log = readAll(dir + "/cc.log");
+        r.errors.push_back("kernel analysis: the kernel body does not compile for tracing (x86, " + srcName + "):\n" +
+                           log.substr(0, 1500));
+        return false;
+    }
+    // The harness executes the user's kernel body on x86: a kernel that never ends (e.g.
+    // `for (int k = 0; i < 16; k++)`) used to hang aiehlc forever. Bound each run;
+    // AIEHLC_TRACE_TIMEOUT=<seconds> overrides (0 = no limit). The two inputs run at the same time.
+    int code[2] = {0, 0};
+    std::thread second([&] { code[1] = runTraceSeed(dir, 2, rows, cols, pp, limit); });
+    code[0] = runTraceSeed(dir, 1, rows, cols, pp, limit);
+    second.join();
+    for (int seed : {1, 2}) {
+        std::string err = traceRunError(dir, seed, code[seed - 1], limit, rows, cols, srcName);
+        if (!err.empty()) {
+            r.errors.push_back(err);
+            return false;
+        }
+        runs.push_back(parseTrace(readAll(dir + "/trace" + std::to_string(seed) + ".txt")));
+    }
+    if (key.size() == 64) { // publish atomically: a reader sees both traces or none
+        std::string tmp = cache + "/" + key + ".tmp" + std::to_string(getpid());
+        std::string pub = "mkdir -p '" + tmp + "' && cp " + dir + "/trace1.txt " + dir + "/trace2.txt '" + tmp +
+                          "/' && mv -T '" + tmp + "' '" + cache + "/" + key + "' 2>/dev/null; rm -rf '" + tmp + "'";
+        std::system(pub.c_str());
+    }
+    return true;
+}
+
+// Trace the kernel for two inputs; fills events (input 1) and records errors.
 bool runHarness(const std::string &harness, const std::string &srcName, int rows, int cols, int pp,
                 std::vector<Event> &events, KernelTraceResult &r) {
     const char *tmpEnv = std::getenv("TMPDIR");
@@ -538,70 +670,14 @@ bool runHarness(const std::string &harness, const std::string &srcName, int rows
         return false;
     }
     std::string dir = tmpl.data();
-    {
-        std::ofstream f(dir + "/harness.cc");
-        f << harness;
-    }
-    const char *cxx = std::getenv("CXX");
-    std::string cc = std::string(cxx && *cxx ? cxx : "g++") +
-                     " -std=c++20 -O2 -g -w -fsanitize=address -fno-omit-frame-pointer " + "-DAIEHLC_EMU_HEADER='\"" +
-                     std::string(AIEHLC_SOURCE_DIR) + "/src/mlir/runtime/aie_api_x86emu.h\"' " +
-                     (s_traceIncludeDir.empty() ? std::string() : "-I'" + s_traceIncludeDir + "' ") + "-o " + dir +
-                     "/h " + dir + "/harness.cc > " + dir + "/cc.log 2>&1";
-    if (std::system(cc.c_str()) != 0) {
-        std::string log = readAll(dir + "/cc.log");
-        r.errors.push_back("kernel analysis: the kernel body does not compile for tracing (x86, " + srcName + "):\n" +
-                           log.substr(0, 1500));
-        return false;
-    }
-    // The harness executes the user's kernel body on x86: a kernel that never ends (e.g.
-    // `for (int k = 0; i < 16; k++)`) used to hang aiehlc forever. Bound each run;
-    // AIEHLC_TRACE_TIMEOUT=<seconds> overrides (0 = no limit).
-    long limit = 120;
-    if (const char *t = std::getenv("AIEHLC_TRACE_TIMEOUT"); t && *t)
-        limit = std::strtol(t, nullptr, 10);
     std::vector<std::vector<Event>> runs;
-    for (int seed : {1, 2}) {
-        std::string trace = dir + "/trace" + std::to_string(seed) + ".txt";
-        std::string run = (limit > 0 ? "timeout -k 5 " + std::to_string(limit) + " " : std::string()) +
-                          "env ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 " + dir + "/h " + trace + " " +
-                          std::to_string(rows) + " " + std::to_string(cols) + " " + std::to_string(seed) + " " +
-                          std::to_string(pp) + " > " + dir + "/run.log 2>&1";
-        int rc = std::system(run.c_str());
-        int code = WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
-        if (limit > 0 && (code == 124 || code == 137)) { // timeout: TERM -> 124, KILL after -k -> 137
-            std::vector<Event> got = parseTrace(readAll(trace));
-            std::string last;
-            for (auto it = got.rbegin(); it != got.rend(); ++it)
-                if (it->line > 0) {
-                    last = "; the last block operation it reached is at " + srcName + ":" + std::to_string(it->line) +
-                           " (core " + std::to_string(it->p0) + "," + std::to_string(it->p1) + ")";
-                    break;
-                }
-            r.errors.push_back("kernel analysis: the kernel did not finish within " + std::to_string(limit) +
-                               " s when traced on x86 (" + std::to_string(rows) + "x" + std::to_string(cols) +
-                               " mesh, " + std::to_string(got.size()) + " block operation(s) traced" + last +
-                               ") -- most likely an endless loop in the kernel body, e.g. a loop whose condition "
-                               "tests the wrong variable. Set AIEHLC_TRACE_TIMEOUT=<seconds> if the kernel is "
-                               "just slow on x86");
-            if (!std::getenv("AIEHLC_TRACE_KEEP"))
-                std::system(("rm -rf " + dir).c_str());
-            return false;
-        }
-        std::string asan = asanDiagnostic(readAll(dir + "/run.log"), srcName);
-        if (!asan.empty() || rc != 0) {
-            r.errors.push_back(
-                asan.empty() ? "kernel analysis: the traced kernel crashed (exit " + std::to_string(rc) + ")" : asan);
-            if (!std::getenv("AIEHLC_TRACE_KEEP"))
-                std::system(("rm -rf " + dir).c_str());
-            return false;
-        }
-        runs.push_back(parseTrace(readAll(trace)));
-    }
+    bool ok = traceTwoRuns(dir, harness, srcName, rows, cols, pp, runs, r);
     if (std::getenv("AIEHLC_TRACE_KEEP"))
         r.notes.push_back("kernel analysis harness kept in " + dir);
     else
         std::system(("rm -rf " + dir).c_str());
+    if (!ok)
+        return false;
     events = runs[0];
     // Same schedule for any data (R1).
     size_t n = std::min(runs[0].size(), runs[1].size());

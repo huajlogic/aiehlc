@@ -73,7 +73,7 @@ kernel_stamp() {
                          "${WORKLOCAL_DIR}/kernel.cc" 2>/dev/null); do
             [ -f "${WORKLOCAL_DIR}/${inc}" ] && { echo "${inc}"; sha256sum < "${WORKLOCAL_DIR}/${inc}"; }
         done
-        echo "$1 ${AIE_VERSION:-5} ${PLATFORM:-baremetal} ${USE_LLVM_AIE:-false} ${DEBUG_SYMS:-0}"
+        echo "$1 ${AIE_VERSION:-5} ${PLATFORM:-baremetal} ${USE_LLVM_AIE:-false} ${DEBUG_SYMS:-0} ${AIEHLC_LLVM_AIE_FLAGS:-}"
     } | sha256sum | cut -d' ' -f1
 }
 
@@ -107,11 +107,16 @@ kobj_cache_key() {
         done
         find "${AIEHLC_ROOT}/src/mlir/runtime" "${AIEHLC_ROOT}/include" -type f \( -name '*.h' -o -name '*.hpp' \) \
             2>/dev/null | LC_ALL=C sort | xargs -r sha256sum | sed "s#${AIEHLC_ROOT}/##"
-        for f in "${AIEHLC_ROOT}/script/build_ctrlpkt_tool.sh" "${AIEHLC_ROOT}/script/hostcompile.sh"; do
+        for f in "${AIEHLC_ROOT}/script/build_ctrlpkt_tool.sh" "${AIEHLC_ROOT}/script/hostcompile.sh" \
+                 "${AIEHLC_ROOT}/script/bcf2ldscript.py" "${AIEHLC_ROOT}/thirdparty/llvm-aie-extra.h"; do
             [ -f "$f" ] && sha256sum < "$f"
         done
         echo "${XILINX_VITIS_AIETOOLS:-} ${XILINX_VITIS:-} ${LLVM_AIE_PATH:-}"
-        echo "defines=${AIEHLC_KERNEL_DEFINES:-} klog=${AIEHLC_KERNEL_LOG:-}"
+        # the compiler itself, not only its path: a rebuilt llvm-aie in the same place must miss
+        if [ "${USE_LLVM_AIE:-false}" = "true" ] && [ -e "${LLVM_AIE_PATH:-}/bin/clang++" ]; then
+            sha256sum < "$(readlink -f "${LLVM_AIE_PATH}/bin/clang++")"
+        fi
+        echo "defines=${AIEHLC_KERNEL_DEFINES:-} klog=${AIEHLC_KERNEL_LOG:-} llvmflags=${AIEHLC_LLVM_AIE_FLAGS:-}"
         echo "deps"; cat "$deps"
     } | sha256sum | cut -d' ' -f1
     rm -f "$deps"
@@ -302,8 +307,12 @@ compile_one_kernel() {
     cd "${WORKLOCAL_DIR}"
 
     local kc_rc=0
-    if [[ "${USE_LLVM_AIE:-false}" == "true" ]] && [[ -n "${LLVM_AIE_PATH:-}" ]] \
-       && [[ -x "${LLVM_AIE_PATH}/bin/clang++" ]]; then
+    # --use-llvm-aie without a usable toolchain is an error, not a silent chess build.
+    if [[ "${USE_LLVM_AIE:-false}" == "true" ]] && [[ ! -x "${LLVM_AIE_PATH:-}/bin/clang++" ]]; then
+        echo "Error: --use-llvm-aie but no llvm-aie clang++ at LLVM_AIE_PATH='${LLVM_AIE_PATH:-}'"
+        return 1
+    fi
+    if [[ "${USE_LLVM_AIE:-false}" == "true" ]]; then
         echo "[hostcompile] Using llvm-aie (${LLVM_AIE_PATH})"
         source "${AIEHLC_ROOT}/script/kc.sh" \
             --kernel-cc ./kernel.cc \

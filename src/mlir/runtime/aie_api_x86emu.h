@@ -462,6 +462,9 @@ accum<accfloat, N> mul(const vector<A, N> &a, B b) {
 }
 template <class Tag, class A, class B, unsigned N>
 accum<Tag, N> mac(const accum<Tag, N> &acc, const vector<A, N> &a, const vector<B, N> &b) {
+#ifdef AIEHLC_EMU_NOCOMPUTE
+    return acc;
+#endif
     accum<Tag, N> r;
     for (unsigned i = 0; i < N; i++)
         r.v[i] = accum<Tag, N>::wrap(acc.v[i] + emu::prod<Tag>(a.v[i], b.v[i]));
@@ -474,6 +477,9 @@ struct tile {
     uint64_t cycles() const { return 0; }
 };
 
+// AIEHLC_EMU_NOCOMPUTE (the kernel analysis' default trace): mac() keeps the accumulator unchanged. The
+// operands are still loaded (bounds / use-before-load checks see every read); only the arithmetic, which
+// the trace never looks at, is skipped. aiehlc.sh --release traces with it off.
 // C (M x N) += A (M x K) * B (K x N), row-major, 32-bit accumulation for
 // 8/16-bit operands (acc32 wraps like the hardware accumulator); accfloat:
 // bf16 x bf16 products are exact in fp32 and are summed in fp32.
@@ -483,6 +489,9 @@ template <unsigned M, unsigned K, unsigned N, class TA, class TB, class Tag = ac
     mmul() { c = zeros<Tag, M * N>(); }
     explicit mmul(const accum_type &a) : c(a) {}
     void mac(const vector<TA, M * K> &a, const vector<TB, K * N> &b) {
+#ifdef AIEHLC_EMU_NOCOMPUTE
+        return;
+#endif
         for (unsigned m = 0; m < M; m++)
             for (unsigned n = 0; n < N; n++) {
                 typename accum_type::storage s = c.v[m * N + n];

@@ -1,6 +1,6 @@
 ---
 name: aiehlcbuildcache
-description: aiehlc.sh rebuild caches (default ON) -- alib skip (`alib up to date` / `alib needs a rebuild`, --rebuild-alib), kernel .o cache (`KOBJ cache hit/store`, AIEHLC_KOBJ_CACHE), host object cache (`object cache ... N of M objects reused`, HOSTCOMPILE_OBJ_CACHE). Suspect a stale build / force a rebuild / turn a cache off; why the kernel key lists kernel.cc's #includes; why "the files exist" is never a cache key.
+description: aiehlc.sh rebuild caches (default ON) -- alib skip (`alib up to date` / `alib needs a rebuild`, --rebuild-alib), kernel .o cache (`KOBJ cache hit/store`, AIEHLC_KOBJ_CACHE), host object cache (`object cache ... N of M objects reused`, HOSTCOMPILE_OBJ_CACHE). Suspect a stale build / force a rebuild / turn a cache off; why the kernel key lists kernel.cc's #includes; why "the files exist" is never a cache key.; kernel trace cache and fast trace (`trace reused from`, `fast trace (MAC arithmetic skipped`, AIEHLC_TRACE_CACHE, --release / AIEHLC_TRACE_FULL), a kernel with an accumulator-dependent schedule that builds but hangs
 ---
 
 # aiehlc.sh rebuild caches
@@ -57,3 +57,13 @@ Dirs: `~/.cache/aiehlc/{kobj,hobj}` (`XDG_CACHE_HOME` honoured); kobj pruned to
 
 The raw (non-tiling) single-kernel flow in `aiehlc.sh` still compiles its kernels and
 runtime every run (it gets the alib skip only).
+
+## Kernel trace (x86 run of a kernel-only kernel)
+
+| symptom / question | answer |
+|---|---|
+| `[KernelAnalysis] note: kernel analysis: trace reused from ~/.cache/aiehlc/trace/<key>` | the trace cache: key = the preprocessed harness (kernel body, every header, the emulator, the defines) + flags + mesh args; only successful traces are stored. `AIEHLC_TRACE_CACHE=off` disables, `=<dir>` moves it |
+| `fast trace (MAC arithmetic skipped ...)` | default: `aie_api_x86emu.h` `AIEHLC_EMU_NOCOMPUTE` -- `aie::mmul::mac` / `aie::mac` keep the accumulator. Same block schedule (hence DMA) for every kernel that builds, since a schedule depending on data is already an error |
+| a kernel whose loads depend on an accumulator value builds, then hangs on the board | the fast trace computes the same (unchanged) accumulator for both inputs, so the data-dependence check cannot see it: build with `aiehlc.sh --release` (`AIEHLC_TRACE_FULL=1`), which emulates every MAC |
+| trace still slow | scalar C arithmetic in the kernel is not skipped; `AIEHLC_TRACE_KEEP=1` keeps `/tmp/aiehlc_trace_*/` (harness.cc, run1/run2.log) to time it by hand |
+

@@ -14,6 +14,19 @@
 #define GEMM_PLAN_TILE_H
 // (macros only: the kernel body declares KaMM4 = aie::mmul<8, 8, 8, int8_t, int8_t>)
 #define K4_H (KA_KC / 8 * 64)
+/* chess flattens the k loop of a block on chess_flatten_loop; llvm-aie defines that macro empty, so ask
+   clang for the same full unroll (then the next block's MACs can hide this block's accumulator stores).
+   GP_K4_UNROLL=0 (llvm-aie only) keeps the loop: ~7 s instead of ~40 s per kernel compile, same results,
+   for functional work only -- it runs at ~55-60 % of peak, and the 85 % bottleneck (accumulator register
+   pressure) only exists in the unrolled form, so tune and sign off with the default. */
+#ifndef GP_K4_UNROLL
+#define GP_K4_UNROLL 1
+#endif
+#if defined(__clang__) && !defined(__chess__) && GP_K4_UNROLL
+#define K4_FLATTEN _Pragma("clang loop unroll(full)")
+#else
+#define K4_FLATTEN
+#endif
 #define K4_LD(c, p)                                                                                                    \
     {                                                                                                                  \
         aie::accum<acc32, 64> q0_, q1_, q2_, q3_;                                                                      \
@@ -76,11 +89,10 @@
     {                                                                                                                  \
         const int8_t *__restrict pa_ = (pa0);                                                                          \
         const int8_t *__restrict pb_ = (pb0);                                                                          \
-        for (int ki = 2; ki < KA_KC / 8; ki += 2)                                                                      \
-            chess_flatten_loop {                                                                                       \
-                K4_STEP(c, pa_ + ki * 64, pb_ + ki * 64);                                                              \
-                K4_STEPW(c, pa_ + ki * 64 + 64, pb_ + ki * 64 + 64);                                                   \
-            }                                                                                                          \
+        K4_FLATTEN for (int ki = 2; ki < KA_KC / 8; ki += 2) chess_flatten_loop {                                      \
+            K4_STEP(c, pa_ + ki * 64, pb_ + ki * 64);                                                                  \
+            K4_STEPW(c, pa_ + ki * 64 + 64, pb_ + ki * 64 + 64);                                                       \
+        }                                                                                                              \
         K4_STEP(c, (npa), (npb));                                                                                      \
         K4_STEPW(c, (npa) + 64, (npb) + 64);                                                                           \
     }

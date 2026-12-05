@@ -51,6 +51,11 @@ declaretile.self`, `routed 28 plan net(s): 138 switch connections`,
 
 The first launch (2.18 ms) also loads the kernel and B; it is excluded from the steady mean.
 
+**llvm-aie kernel compiler** (`aiehlc.sh --use-llvm-aie`, vek385-7, 2026-12-04): 1.150-1.152 ms steady, **85.3-85.5 %**,
+GOLDEN PASS (chess on the same board that day: 1.128-1.132 ms, 87.0 %). Needs the patched llvm-aie
+(`script/build_llvm_aie.sh`) and the llvm-aie-only paths in `gemm_plan_tile.h` / `aie_block_io_plan.h`;
+`doc/design/llvm_aie_kernel_compiler.md`.
+
 ## Data types and meshes (`GP_DTYPE`, `GP_HW_ROWS` x `GP_HW_COLS`; palmyra-14, 1000 MHz, 2026-11-28)
 
 `--define GP_DTYPE=1..5`: int8, bf16, fp16, bf32 (bf16 in / fp32 out), fp32. The ports stay byte windows; the

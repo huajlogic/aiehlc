@@ -20,7 +20,7 @@ run_cmd() {
 }
 
 usage() {
-    echo "Usage: $0 --runtime-source-file <path> --aie-version <version> [--kernel-count <count>] [--kernel <source> [<directory>]] [--aielib-only] [--prettydebug] [-gdb] [--profiling] [--skip-bss|--skip-port-bss] [-serialize] [-fast] [--rebuild-alib] [--define NAME[=VALUE]]..."
+    echo "Usage: $0 --runtime-source-file <path> --aie-version <version> [--kernel-count <count>] [--kernel <source> [<directory>]] [--aielib-only] [--prettydebug] [-gdb] [--profiling] [--skip-bss|--skip-port-bss] [-serialize] [-fast] [--release] [--rebuild-alib] [--define NAME[=VALUE]]..."
     echo "  --platform    baremetal (default) | sim | linux | baremetal_debug"
     echo "                'baremetal_debug' builds a baremetal ELF and writes sim_config.sh so the debug"
     echo "                UI can run either a hardware test or a simulator run from one build."
@@ -35,6 +35,9 @@ usage() {
     echo "                at once on one tree can wipe each other's alib; use separate worktrees or -serialize."
     echo "  --rebuild-alib  rebuild thirdparty/alib (aie-rt) even when its key says it is current (also"
     echo "                AIEHLC_ALIB_REBUILD=1). Default: skipped when alib/.aiehlc_libcache_key matches."
+    echo "  --release     the full x86 kernel trace (every MAC emulated; AIEHLC_TRACE_FULL=1). The default trace skips"
+    echo "                the MAC arithmetic (same DMA for every kernel that builds), but then cannot catch a load /"
+    echo "                store schedule that depends on computed values -- use --release for a new kernel and sign-off"
     echo "  -fast         faster rebuilds, same output: share compiled kernel .o across build dirs (AIEHLC_FAST=1;"
     echo "                cache AIEHLC_KOBJ_CACHE, default ~/.cache/aiehlc/kobj, capped at AIEHLC_KOBJ_CACHE_MAX_MB=4096)"
     return 1
@@ -391,6 +394,7 @@ GDB_MODE=0
 PROFILING=0
 SKIP_BSS=0
 FAST=""
+RELEASE=""
 # Build-time macros for EVERY stage (front end, x86 kernel trace, dataflow plan, kernel compile, host
 # compile): AIEHLC_DEFINES="-DNAME=VALUE ..." from the caller plus each --define NAME[=VALUE]. aiehlc
 # writes them as #define lines at the top of the source text (injectUserDefines), so everything built
@@ -468,6 +472,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         -fast|--fast)
             FAST=1
+            shift
+            ;;
+        --release)
+            RELEASE=1
             shift
             ;;
         --define)
@@ -751,13 +759,13 @@ if [ "$GDB_MODE" -eq 1 ]; then
     echo "Launching aiehlc under gdb (-gdb)..."
     echo "  Tip: 'run' to start, 'bt' on crash, 'break <fn>' before run. aiehlc args are pre-set."
     dbg_echo "+ gdb --args ${AIEHLC} ${AIEHLC_ARGS[*]} ${runtime_source_file} --"
-    AIEHLC_DEFINES="${USER_DEFINES}" gdb --args "${AIEHLC}" \
+    AIEHLC_TRACE_FULL="${RELEASE:-${AIEHLC_TRACE_FULL:-0}}" AIEHLC_DEFINES="${USER_DEFINES}" gdb --args "${AIEHLC}" \
         "${AIEHLC_ARGS[@]}" \
         ${runtime_source_file} --
     AIEHLC_RC=$?
 else
     dbg_echo "+ $LD_SO --library-path ${LIB_PATH}:${LIB_BASE_PATH} ${AIEHLC} ${AIEHLC_ARGS[*]} ${runtime_source_file} --"
-    AIEHLC_DEFINES="${USER_DEFINES}" "$LD_SO" --library-path "${LIB_PATH}:${LIB_BASE_PATH}" "${AIEHLC}" \
+    AIEHLC_TRACE_FULL="${RELEASE:-${AIEHLC_TRACE_FULL:-0}}" AIEHLC_DEFINES="${USER_DEFINES}" "$LD_SO" --library-path "${LIB_PATH}:${LIB_BASE_PATH}" "${AIEHLC}" \
         "${AIEHLC_ARGS[@]}" \
         ${runtime_source_file} -- 2> >(tee "$AIEHLC_ERRLOG" >&2)
     AIEHLC_RC=$?

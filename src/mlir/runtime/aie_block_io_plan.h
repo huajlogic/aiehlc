@@ -35,9 +35,50 @@
 
 AIEHLC_PLAN_INLINE int aiehlc_plan_operand(const aiehlc_blk_desc &d);
 
+#if defined(__AIENGINE__) && defined(__clang__) && !defined(__chess__)
+// llvm-aie: the per-core values as tables indexed by (operand, mesh row). pm is a run-time value (one ELF
+// for every core) and llvm-aie turns the generated ?: chains into branches -- five delay slots each, at
+// every chunk boundary; a table load is loop invariant and leaves the loop. Rows past the mesh read the
+// chain's default and are never used. (chess folds the chains into sel instructions: kept as they were.)
+#define AIEHLC_PLAN_ROW_(M, o) {M(o, 0), M(o, 1), M(o, 2), M(o, 3), M(o, 4), M(o, 5), M(o, 6), M(o, 7)}
+#define AIEHLC_PLAN_TAB_(M)                                                                                            \
+    {AIEHLC_PLAN_ROW_(M, 0), AIEHLC_PLAN_ROW_(M, 1), AIEHLC_PLAN_ROW_(M, 2), AIEHLC_PLAN_ROW_(M, 3)}
+static const int aiehlc_plan_view_tab[4][8] = AIEHLC_PLAN_TAB_(AIEHLC_PLAN_VIEW);
+static const int aiehlc_plan_lock_tab[4][8] = AIEHLC_PLAN_TAB_(AIEHLC_PLAN_LOCK);
+static const int aiehlc_plan_reader_tab[4][8] = AIEHLC_PLAN_TAB_(AIEHLC_PLAN_READER);
+static_assert(AIEHLC_PLAN_OPERANDS <= 4, "aie_block_io_plan.h: the plan tables hold 4 operands");
+AIEHLC_PLAN_INLINE uintptr_t aiehlc_plan_view(int o, int pm) { return (uintptr_t)aiehlc_plan_view_tab[o][pm & 7]; }
+AIEHLC_PLAN_INLINE int aiehlc_plan_lockbase(int o, int pm) { return aiehlc_plan_lock_tab[o][pm & 7]; }
+AIEHLC_PLAN_INLINE int aiehlc_plan_reader(int o, int pm) { return aiehlc_plan_reader_tab[o][pm & 7]; }
+#else
 AIEHLC_PLAN_INLINE uintptr_t aiehlc_plan_view(int o, int pm) { return (uintptr_t)AIEHLC_PLAN_VIEW(o, pm); }
 AIEHLC_PLAN_INLINE int aiehlc_plan_lockbase(int o, int pm) { return (int)AIEHLC_PLAN_LOCK(o, pm); }
 AIEHLC_PLAN_INLINE int aiehlc_plan_reader(int o, int pm) { return (int)AIEHLC_PLAN_READER(o, pm); }
+#endif
+// A plan buffer's address as a pointer. chess: the plain cast. llvm-aie: the address is an integer, so the
+// cast pointer has no underlying object and LLVM must assume it may alias every kernel static -- the
+// accumulator stores of one block then fence the operand loads of the next (16 serial VSTs per block, 65 %
+// instead of 87 % on the 2 x 8 GEMM). Offsetting one linker-defined object at address 0 (aiehlc_plan_dm,
+// bcf2ldscript.py) gives the same address with an identity of its own; plan buffers never overlap the
+// kernel's statics (the plan allocates them around the bcf's fixed buffers).
+#if defined(__AIENGINE__) && defined(__clang__) && !defined(__chess__)
+extern "C" int8_t aiehlc_plan_dm[];
+#define AIEHLC_PLAN_PTR(addr) (aiehlc_plan_dm + (uintptr_t)(addr))
+#else
+#define AIEHLC_PLAN_PTR(addr) ((int8_t *)(addr))
+#endif
+// A chunk's locks. llvm-aie: the pointer-coupled forms (aie2ps_locks.h), which order the lock only against
+// accesses that may alias the chunk -- every plan buffer is aiehlc_plan_dm-based, so all of them -- and leave
+// the core's own data (accumulators, stack reloads, constant tables) free to move across it. The plain forms
+// are a barrier to every access, and at a chunk boundary each stack reload of a lock id then waited out the
+// lock's resume delay behind the lock before it. chess: the plain forms (it orders on chess_memory_fence).
+#if defined(__AIENGINE__) && defined(__clang__) && !defined(__chess__)
+#define AIEHLC_PLAN_ACQ(p, id, v) acquire_greater_equal((const void *)(p), (unsigned)(id), (unsigned)(v))
+#define AIEHLC_PLAN_REL(p, id, v) release((void *)(p), (unsigned)(id), (int)(v))
+#else
+#define AIEHLC_PLAN_ACQ(p, id, v) acquire_greater_equal((id), (v))
+#define AIEHLC_PLAN_REL(p, id, v) release((id), (v))
+#endif
 
 // Per-core copies (AIEHLC_PLAN_COPY; load_buffer {.share = aie::share::broadcast}): every core holds its own
 // copy of each such operand's stream, on the operand's own S2MM channel, `OP_SLOTS(o)` buffers of one chunk
@@ -52,11 +93,11 @@ AIEHLC_PLAN_INLINE aiehlc_block_ptr aiehlc_load_buffer(W *win, const aiehlc_blk_
     if (o < 0) /* not a planned operand: its generated window */
         return aiehlc_window_load(win, d, cur, pm, p1, off, shape, parts);
     const unsigned g = (unsigned)cur.n++;
-    acquire_greater_equal(aiehlc_plan_lockbase(o, pm) + (int)AIEHLC_PLAN_OP_F(o, pm), 1);
+    int8_t *const b = AIEHLC_PLAN_PTR(aiehlc_plan_view(o, pm) + AIEHLC_PLAN_OP_SLOT_LO(o, pm) +
+                                      (g % (unsigned)AIEHLC_PLAN_OP_SLOTS(o, pm)) * AIEHLC_PLAN_OP_SLOT_STRIDE(o, pm));
+    AIEHLC_PLAN_ACQ(b, aiehlc_plan_lockbase(o, pm) + (int)AIEHLC_PLAN_OP_F(o, pm), 1);
     chess_memory_fence();
-    return {(int8_t *)(aiehlc_plan_view(o, pm) + AIEHLC_PLAN_OP_SLOT_LO(o, pm) +
-                       (g % (unsigned)AIEHLC_PLAN_OP_SLOTS(o, pm)) * AIEHLC_PLAN_OP_SLOT_STRIDE(o, pm)),
-            (long)AIEHLC_PLAN_OP_PART_STRIDE(o, pm)};
+    return {b, (long)AIEHLC_PLAN_OP_PART_STRIDE(o, pm)};
 }
 template <typename W>
 AIEHLC_PLAN_INLINE void aiehlc_release(W *win, const aiehlc_blk_desc &d, aiehlc_blk_cursor &cur, int pm, int) {
@@ -68,9 +109,11 @@ AIEHLC_PLAN_INLINE void aiehlc_release(W *win, const aiehlc_blk_desc &d, aiehlc_
     }
     const unsigned r = (unsigned)cur.r++;
     chess_memory_fence();
-    release(aiehlc_plan_lockbase(o, pm) + (int)AIEHLC_PLAN_OP_E(o, pm) +
-                (int)(r % (unsigned)AIEHLC_PLAN_OP_SLOTS(o, pm)),
-            1);
+    AIEHLC_PLAN_REL(AIEHLC_PLAN_PTR(aiehlc_plan_view(o, pm) + AIEHLC_PLAN_OP_SLOT_LO(o, pm) +
+                                    (r % (unsigned)AIEHLC_PLAN_OP_SLOTS(o, pm)) * AIEHLC_PLAN_OP_SLOT_STRIDE(o, pm)),
+                    aiehlc_plan_lockbase(o, pm) + (int)AIEHLC_PLAN_OP_E(o, pm) +
+                        (int)(r % (unsigned)AIEHLC_PLAN_OP_SLOTS(o, pm)),
+                    1);
 }
 template <typename W>
 AIEHLC_PLAN_INLINE aiehlc_block_ptr aiehlc_store_buffer(W *win, const aiehlc_blk_desc &, aiehlc_blk_cursor &, int, int,
@@ -101,14 +144,15 @@ AIEHLC_PLAN_INLINE aiehlc_block_ptr aiehlc_load_buffer(W *win, const aiehlc_blk_
     if (o < 0) /* not a shared operand: its generated window */
         return aiehlc_window_load(win, d, cur, pm, p1, off, shape, parts);
     const unsigned g = (unsigned)cur.n++;
+    int8_t *const b = AIEHLC_PLAN_PTR(aiehlc_plan_view(o, pm) + AIEHLC_PLAN_SLOT_LO +
+                                      aiehlc_plan_buffer(g) * AIEHLC_PLAN_SLOT_STRIDE);
     const int i = aiehlc_plan_reader(o, pm);
     const int acq =
         aiehlc_plan_lockbase(o, pm) + AIEHLC_PLAN_LOCK_F + i * AIEHLC_PLAN_LOCK_HAND_DELTA + aiehlc_plan_ch(g);
-    acquire_greater_equal(acq, 1);
-    release(acq + AIEHLC_PLAN_LOCK_HAND_DELTA, i < AIEHLC_PLAN_READERS - 1);
+    AIEHLC_PLAN_ACQ(b, acq, 1);
+    AIEHLC_PLAN_REL(b, acq + AIEHLC_PLAN_LOCK_HAND_DELTA, i < AIEHLC_PLAN_READERS - 1);
     chess_memory_fence();
-    return {(int8_t *)(aiehlc_plan_view(o, pm) + AIEHLC_PLAN_SLOT_LO + aiehlc_plan_buffer(g) * AIEHLC_PLAN_SLOT_STRIDE),
-            AIEHLC_PLAN_PART_STRIDE};
+    return {b, AIEHLC_PLAN_PART_STRIDE};
 }
 // Releases come in load order: the count says which buffer's E lock to give back.
 template <typename W>
@@ -121,7 +165,9 @@ AIEHLC_PLAN_INLINE void aiehlc_release(W *win, const aiehlc_blk_desc &d, aiehlc_
     }
     const unsigned r = (unsigned)cur.r++;
     chess_memory_fence();
-    release(aiehlc_plan_lockbase(o, pm) + AIEHLC_PLAN_LOCK_E + (int)aiehlc_plan_buffer(r), 1);
+    int8_t *const b = AIEHLC_PLAN_PTR(aiehlc_plan_view(o, pm) + AIEHLC_PLAN_SLOT_LO +
+                                      aiehlc_plan_buffer(r) * AIEHLC_PLAN_SLOT_STRIDE);
+    AIEHLC_PLAN_REL(b, aiehlc_plan_lockbase(o, pm) + AIEHLC_PLAN_LOCK_E + (int)aiehlc_plan_buffer(r), 1);
 }
 // The output is the generated window (ping-pong, its own locks); only the block check is dropped.
 template <typename W>
