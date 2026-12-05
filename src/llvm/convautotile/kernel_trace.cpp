@@ -10,7 +10,10 @@
 #include "trace_routing.h"
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <deque>
+#include <mutex>
 #include <thread>
 #include <cstdio>
 #include <cstdlib>
@@ -527,6 +530,21 @@ std::vector<Event> parseTrace(const std::string &text) {
 // #includes ("gemm_plan_tile.h") resolve there, as they do for the core compile (worklocal copy).
 static std::string s_traceIncludeDir;
 
+// Progress of the trace on stderr, flushed at once: compiling and running the harness takes seconds to
+// minutes with nothing else printed, which looked like a hang.
+static void traceProgress(const std::string &msg) {
+    std::fprintf(stderr, "[KernelAnalysis] %s\n", msg.c_str());
+    std::fflush(stderr);
+}
+static double secondsSince(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+static std::string secs(double s) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%.1f s", s);
+    return b;
+}
+
 // The trace mode. Default: AIEHLC_EMU_NOCOMPUTE -- the emulated mac() skips its arithmetic (the trace records
 // block operations, never accumulator values; operand loads still run). AIEHLC_TRACE_FULL=1 (aiehlc.sh
 // --release) emulates every MAC, so a kernel whose load / store schedule depends on computed values is
@@ -605,6 +623,9 @@ static bool traceTwoRuns(const std::string &dir, const std::string &harness, con
     long limit = 120;
     if (const char *t = std::getenv("AIEHLC_TRACE_TIMEOUT"); t && *t)
         limit = std::strtol(t, nullptr, 10);
+    traceProgress("tracing " + srcName + " on x86 (" + std::to_string(rows) + "x" + std::to_string(cols) +
+                  " mesh, two inputs, " +
+                  (full ? "full trace: every MAC emulated" : "fast trace: MAC arithmetic skipped") + ") ...");
     r.notes.push_back(full ? "kernel analysis: full trace (every MAC emulated, --release)"
                            : "kernel analysis: fast trace (MAC arithmetic skipped; --release / AIEHLC_TRACE_FULL=1 "
                              "for the full trace that also catches a schedule depending on computed values)");
@@ -622,13 +643,19 @@ static bool traceTwoRuns(const std::string &dir, const std::string &harness, con
             std::string t1 = readAll(hit + "/trace1.txt"), t2 = readAll(hit + "/trace2.txt");
             if (!t1.empty() && !t2.empty()) {
                 runs = {parseTrace(t1), parseTrace(t2)};
+                traceProgress("  trace reused from the cache (" + std::to_string(runs[0].size()) +
+                              " block operations)");
                 r.notes.push_back("kernel analysis: trace reused from " + hit);
                 return true;
             }
         }
     }
     std::string cc = compiler + flags + "-o " + dir + "/h " + dir + "/harness.cc > " + dir + "/cc.log 2>&1";
-    if (std::system(cc.c_str()) != 0) {
+    auto t0 = std::chrono::steady_clock::now();
+    traceProgress("  compiling the kernel for x86 ...");
+    int ccrc = std::system(cc.c_str());
+    traceProgress("  compiled (" + secs(secondsSince(t0)) + ")");
+    if (ccrc != 0) {
         std::string log = readAll(dir + "/cc.log");
         r.errors.push_back("kernel analysis: the kernel body does not compile for tracing (x86, " + srcName + "):\n" +
                            log.substr(0, 1500));
@@ -638,9 +665,25 @@ static bool traceTwoRuns(const std::string &dir, const std::string &harness, con
     // `for (int k = 0; i < 16; k++)`) used to hang aiehlc forever. Bound each run;
     // AIEHLC_TRACE_TIMEOUT=<seconds> overrides (0 = no limit). The two inputs run at the same time.
     int code[2] = {0, 0};
+    t0 = std::chrono::steady_clock::now();
+    traceProgress("  running the kernel for two inputs ...");
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    std::thread beat([&] { // a line every 10 s while the runs last (a full trace of a big kernel takes minutes)
+        std::unique_lock<std::mutex> lk(mu);
+        while (!cv.wait_for(lk, std::chrono::seconds(10), [&] { return done; }))
+            traceProgress("  ... still running (" + secs(secondsSince(t0)) + ")");
+    });
     std::thread second([&] { code[1] = runTraceSeed(dir, 2, rows, cols, pp, limit); });
     code[0] = runTraceSeed(dir, 1, rows, cols, pp, limit);
     second.join();
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        done = true;
+    }
+    cv.notify_all();
+    beat.join();
     for (int seed : {1, 2}) {
         std::string err = traceRunError(dir, seed, code[seed - 1], limit, rows, cols, srcName);
         if (!err.empty()) {
@@ -649,6 +692,7 @@ static bool traceTwoRuns(const std::string &dir, const std::string &harness, con
         }
         runs.push_back(parseTrace(readAll(dir + "/trace" + std::to_string(seed) + ".txt")));
     }
+    traceProgress("  traced (" + secs(secondsSince(t0)) + "): " + std::to_string(runs[0].size()) + " block operations");
     if (key.size() == 64) { // publish atomically: a reader sees both traces or none
         std::string tmp = cache + "/" + key + ".tmp" + std::to_string(getpid());
         std::string pub = "mkdir -p '" + tmp + "' && cp " + dir + "/trace1.txt " + dir + "/trace2.txt '" + tmp +
