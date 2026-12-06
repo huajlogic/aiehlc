@@ -43,7 +43,7 @@ compiler binary's hash, `bcf2ldscript.py` and `thirdparty/llvm-aie-extra.h`).
 | plan buffers get an object of their own (`aiehlc_plan_dm + address`), so accumulator stores no longer fence operand loads | `aie_block_io_plan.h` `AIEHLC_PLAN_PTR` | 74.4 |
 | per-core plan values as tables (llvm-aie turned the `?:` chains into branches) | `aie_block_io_plan.h` | 75.2 |
 | pointer-coupled locks (`acquire_greater_equal(ptr, id, v)`): a lock orders only plan-buffer accesses | `aie_block_io_plan.h` `AIEHLC_PLAN_ACQ/REL` | 78.2 |
-| compiler: accumulator-chain register hints (patch 0001) | `thirdparty/llvm-aie-patches/` | 85.3-85.5 |
+| compiler: accumulator-chain register hints (patch 0001; 0002 / 0003 leave this kernel byte-identical, 85.39-85.45 % 2026-12-05) | `thirdparty/llvm-aie-patches/` | 85.3-85.5 |
 
 All source changes are under `defined(__AIENGINE__) && defined(__clang__) && !defined(__chess__)`; the chess
 build's `kernel.cc` is unchanged and still runs at 87.0 %.
@@ -76,7 +76,9 @@ non-MAC instructions (chess 6.1 %) and 6.5 % in bank conflicts (4.7 %).
   `IntrArgMemOnly` and `mayLockOrderWithMemOp` drops the ordering for accesses that cannot alias the buffer --
   every plan buffer is `aiehlc_plan_dm`-based, so all of them stay ordered; stack, accumulators and tables move.
 
-### The compiler patch (`thirdparty/llvm-aie-patches/0001-aie2ps-accumulator-chain-allocation-hints.patch`)
+### The compiler patches (`thirdparty/llvm-aie-patches/`)
+
+**0001 -- accumulator-chain register hints.**
 
 The GEMM block keeps 8 accumulators live -- every `dm` register of the core. A MAC may write another register
 than the one it reads; the greedy allocator, without hints, rotated accumulators between registers, and with
@@ -87,6 +89,29 @@ accumulator chain (an instruction's whole-register accumulator def <-> use, brea
 and hints the physical registers already assigned along it, nearest first. Soft hints; other classes keep the
 default. Result on the GEMM block: 128 bundles for 128 MACs, no spill (was 137 with 13 spill lines), the chunk
 loop 305 bundles (was 340). With it `-mllvm -aie-loop-aware=false` (worth 2 % before) no longer helps.
+
+**0002 -- chain tails and fp32 accumulators.** On a one-core kernel with the K loop rolled
+(`example/llvmaie/mmcore/`, `mm_i8_2x4`) 0001 cost 20 cycles: a chain *tail* (the last MAC of a chain, only
+stored) has a long, low-weight live range, so the greedy allocator takes it before the rest of its chain; with no
+hint it took the register of another chain whose epilogue MACs were not allocated yet, and that chain was evicted
+-- one accumulator through the stack around the write-back. Such a tail is now hinted away from the registers of
+chains still being allocated. Restricted to *original* virtual registers: applied to the allocator's split pieces
+of spilled accumulators too, it changed gemm_plan's reload placement (1178 -> 1210 bundles, 84.71 % on the board).
+0002 also extends the hints to 1024-bit (fp32) accumulators: a bf16 2 x 4 block goes 581 -> 453 cycles. Without
+them 105 of its 192 MACs write `cml0` (the other chains are moved in and out of it), so consecutive MACs depend on
+each other and 88 nop bundles fill the latency; with them 46 MACs write `cml0` and 28 nop bundles remain, and half
+of the (more numerous) accumulator stack moves ride in MAC bundles. Lit test `acc-chain-fp32-hints.ll`.
+Switches: `-aie2ps-acc-chain-hints`, `-aie2ps-acc-chain-hints-1024`, `-aie2ps-acc-tail-steer`.
+
+**0003 -- `AIESinkPreheaderLoads`.** LICM hoists every invariant load to the preheader; when a 2 x 4 block's K
+loop is unrolled, the 48 A vectors of a row block are invariant across the column loop and all of them were
+hoisted, spilled and reloaded (57 + 65 stack moves per call). The IR pass moves such loads back to their use when
+they exceed the vector register file (768 B) and the loop does not write that memory: 1064 -> 1021 cycles.
+
+Measured on seven one-core kernels (int8 / int16 / bf16 GEMMs, FIR, element-wise) and gemm_plan with the nightly,
+0001 and 0001-0003: none slower, four faster -- `example/llvmaie/mmcore/REPORT.md`. Not adopted, measured there:
+the conservative memory-bank model (`-aie-addrspace-none-is-safe=false`, -4 to -8 % cycles on one-core int8
+kernels, but gemm_plan 70 %) and outer-loop pipelining (<= 2 %).
 
 ## Dead ends (measured, kept out)
 

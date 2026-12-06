@@ -1,0 +1,400 @@
+From 9145bd82ea41a4e713ce3204a63375185b2d0c10 Mon Sep 17 00:00:00 2001
+From: hua jiang <hua.jiang@amd.com>
+Date: Sat, 5 Dec 2026 15:22:53 -0800
+Subject: [PATCH 3/3] [AIE2PS] Sink invariant preheader vector loads back into
+ the loop
+
+LICM hoists every loop-invariant load to the preheader, whatever their
+number. When the hoisted vector loads hold more bytes than the vector
+register file, the register allocator spills them right after the
+preheader and reloads them in the loop: one load + one store + one load
+instead of one load per iteration, while AIE local memory serves the
+original address as fast as the stack slot.
+
+AIESinkPreheaderLoads (IR, after LICM / LSR, before CodeGenPrepare, AIE2PS
+only) moves such loads back next to their first use in the loop, when the
+loop never writes the loaded memory (alias analysis) and all their users
+sit in one block of that loop. The threshold is
+-aie-sink-preheader-loads-bytes (default 768, the AIE2PS 512-bit vector
+register file; 0 disables).
+
+A 2 x 4 int8 matmul with the K loop fully unrolled (48 A vectors per row
+block, invariant across the column loop): operand stack traffic 57 / 65 ->
+7 / 7 per call, 293 -> 239 bundles, 1064 -> 1021 core cycles on a VEK385.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ llvm/lib/Target/AIE/AIE.h                     |   3 +
+ llvm/lib/Target/AIE/AIEBaseTargetMachine.cpp  |   5 +
+ llvm/lib/Target/AIE/AIESinkPreheaderLoads.cpp | 139 ++++++++++++++++++
+ llvm/lib/Target/AIE/CMakeLists.txt            |   1 +
+ .../CodeGen/AIE/aie2ps/llc-pipeline-aie2ps.ll |   8 +-
+ .../AIE/aie2ps/sink-preheader-loads.ll        | 131 +++++++++++++++++
+ 6 files changed, 285 insertions(+), 2 deletions(-)
+ create mode 100644 llvm/lib/Target/AIE/AIESinkPreheaderLoads.cpp
+ create mode 100644 llvm/test/CodeGen/AIE/aie2ps/sink-preheader-loads.ll
+
+diff --git a/llvm/lib/Target/AIE/AIE.h b/llvm/lib/Target/AIE/AIE.h
+index fb95fec47..c33097eb6 100644
+--- a/llvm/lib/Target/AIE/AIE.h
++++ b/llvm/lib/Target/AIE/AIE.h
+@@ -106,6 +106,9 @@ extern char &AIESpillSlotOptimizationID;
+ void initializeAIESpillSlotOptimizationPass(PassRegistry &);
+ extern char &AIEOutlineMemoryGEPID;
+ void initializeAIEOutlineMemoryGEPPass(PassRegistry &);
++extern char &AIESinkPreheaderLoadsID;
++void initializeAIESinkPreheaderLoadsPass(PassRegistry &);
++FunctionPass *createAIESinkPreheaderLoads();
+ 
+ ImmutablePass *createAIEBaseAAWrapperPass();
+ void initializeAIEBaseAAWrapperPassPass(PassRegistry &);
+diff --git a/llvm/lib/Target/AIE/AIEBaseTargetMachine.cpp b/llvm/lib/Target/AIE/AIEBaseTargetMachine.cpp
+index e8f731551..11ab28ece 100644
+--- a/llvm/lib/Target/AIE/AIEBaseTargetMachine.cpp
++++ b/llvm/lib/Target/AIE/AIEBaseTargetMachine.cpp
+@@ -194,6 +194,7 @@ extern "C" LLVM_EXTERNAL_VISIBILITY void LLVMInitializeAIETarget() {
+   initializeAIEEpilogueRegRewriterPass(*PR);
+   initializeAIESiblingLoopVRegMergerPass(*PR);
+   initializeAIEOutlineMemoryGEPPass(*PR);
++  initializeAIESinkPreheaderLoadsPass(*PR);
+   initializeAIEFinalizeBundlePass(*PR);
+   initializeAIEMachineAlignmentPass(*PR);
+   initializeAIE1MachineBlockPlacementPass(*PR);
+@@ -395,6 +396,10 @@ void AIEBasePassConfig::addIRPasses() {
+   if (TM->getOptLevel() > CodeGenOptLevel::None)
+     addPass(createInferAddressSpacesPass());
+   TargetPassConfig::addIRPasses();
++  // After LICM / LSR, before CodeGenPrepare sinks the address arithmetic.
++  if (TM->getOptLevel() > CodeGenOptLevel::None &&
++      TM->getTargetTriple().isAIE2PS())
++    addPass(createAIESinkPreheaderLoads());
+   if (TM->getOptLevel() > CodeGenOptLevel::None) {
+     if (VectorizePartWordStores && !TM->getTargetTriple().isAIE1())
+       addPass(createLoadStoreVectorizerPass());
+diff --git a/llvm/lib/Target/AIE/AIESinkPreheaderLoads.cpp b/llvm/lib/Target/AIE/AIESinkPreheaderLoads.cpp
+new file mode 100644
+index 000000000..196876da0
+--- /dev/null
++++ b/llvm/lib/Target/AIE/AIESinkPreheaderLoads.cpp
+@@ -0,0 +1,139 @@
++//===-- AIESinkPreheaderLoads.cpp - Sink invariant loads back into loops --===//
++//
++// This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// LICM hoists every loop-invariant load to the preheader, whatever their
++// number. When the hoisted vector loads hold more bytes than the vector
++// register file, the register allocator spills them right after the
++// preheader and reloads them in the loop: one load + one store + one load
++// instead of one load per iteration, and AIE local memory serves the original
++// address as fast as the stack slot. This pass moves such loads back next to
++// their first use in the loop, when the loop never writes the loaded memory.
++//
++//===----------------------------------------------------------------------===//
++
++#include "AIE.h"
++#include "llvm/Analysis/AliasAnalysis.h"
++#include "llvm/Analysis/LoopInfo.h"
++#include "llvm/Analysis/MemoryLocation.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/InitializePasses.h"
++#include "llvm/IR/Module.h"
++#include "llvm/Pass.h"
++#include "llvm/Support/CommandLine.h"
++#include "llvm/Support/Debug.h"
++
++using namespace llvm;
++
++#define DEBUG_TYPE "aie-sink-preheader-loads"
++
++static cl::opt<unsigned> SinkThresholdBytes(
++    "aie-sink-preheader-loads-bytes",
++    cl::desc("Sink a preheader's invariant vector loads back into the loop "
++             "when they hold more than this many bytes (0: never)"),
++    cl::init(768), cl::Hidden);
++
++namespace {
++
++class AIESinkPreheaderLoads : public FunctionPass {
++public:
++  static char ID;
++  AIESinkPreheaderLoads() : FunctionPass(ID) {}
++  bool runOnFunction(Function &F) override;
++  void getAnalysisUsage(AnalysisUsage &AU) const override {
++    AU.addRequired<LoopInfoWrapperPass>();
++    AU.addRequired<AAResultsWrapperPass>();
++    AU.addPreserved<LoopInfoWrapperPass>();
++    AU.setPreservesCFG();
++  }
++  StringRef getPassName() const override { return "AIE sink preheader loads"; }
++};
++
++// The single block of L (not of a loop inside L) holding every user of Ld,
++// none of them a PHI; null otherwise.
++BasicBlock *useBlockInLoop(const LoadInst &Ld, const Loop &L,
++                           const LoopInfo &LI) {
++  BasicBlock *UseBB = nullptr;
++  for (const User *U : Ld.users()) {
++    const auto *UI = dyn_cast<Instruction>(U);
++    if (!UI || isa<PHINode>(UI) || (UseBB && UseBB != UI->getParent()))
++      return nullptr;
++    UseBB = const_cast<BasicBlock *>(UI->getParent());
++  }
++  if (!UseBB || LI.getLoopFor(UseBB) != &L)
++    return nullptr;
++  return UseBB;
++}
++
++bool loopMayWrite(const Loop &L, const LoadInst &Ld, AAResults &AA) {
++  const MemoryLocation Loc = MemoryLocation::get(&Ld);
++  for (const BasicBlock *BB : L.blocks())
++    for (const Instruction &I : *BB)
++      if (I.mayWriteToMemory() && isModSet(AA.getModRefInfo(&I, Loc)))
++        return true;
++  return false;
++}
++
++bool sinkInto(Loop &L, const LoopInfo &LI, AAResults &AA,
++              const DataLayout &DL) {
++  BasicBlock *Preheader = L.getLoopPreheader();
++  if (!Preheader)
++    return false;
++  SmallVector<std::pair<LoadInst *, BasicBlock *>, 32> Cands;
++  uint64_t Bytes = 0;
++  for (Instruction &I : *Preheader) {
++    auto *Ld = dyn_cast<LoadInst>(&I);
++    if (!Ld || !Ld->isSimple() || !Ld->getType()->isVectorTy())
++      continue;
++    BasicBlock *UseBB = useBlockInLoop(*Ld, L, LI);
++    if (!UseBB || loopMayWrite(L, *Ld, AA))
++      continue;
++    Cands.push_back({Ld, UseBB});
++    Bytes += DL.getTypeStoreSize(Ld->getType()).getFixedValue();
++  }
++  if (Bytes <= SinkThresholdBytes)
++    return false;
++  LLVM_DEBUG(dbgs() << "AIESinkPreheaderLoads: " << Cands.size() << " loads ("
++                    << Bytes << " B) back into " << L.getHeader()->getName()
++                    << "\n");
++  for (auto [Ld, UseBB] : Cands) {
++    for (Instruction &I : *UseBB) {
++      if (is_contained(I.operands(), Ld)) {
++        Ld->moveBefore(I.getIterator());
++        break;
++      }
++    }
++  }
++  return true;
++}
++
++} // namespace
++
++bool AIESinkPreheaderLoads::runOnFunction(Function &F) {
++  if (skipFunction(F) || SinkThresholdBytes == 0)
++    return false;
++  const LoopInfo &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
++  AAResults &AA = getAnalysis<AAResultsWrapperPass>().getAAResults();
++  const DataLayout &DL = F.getDataLayout();
++  bool Changed = false;
++  for (Loop *L : LI.getLoopsInPreorder())
++    Changed |= sinkInto(*L, LI, AA, DL);
++  return Changed;
++}
++
++char AIESinkPreheaderLoads::ID = 0;
++char &llvm::AIESinkPreheaderLoadsID = AIESinkPreheaderLoads::ID;
++INITIALIZE_PASS_BEGIN(AIESinkPreheaderLoads, DEBUG_TYPE,
++                      "AIE sink preheader loads", false, false)
++INITIALIZE_PASS_DEPENDENCY(LoopInfoWrapperPass)
++INITIALIZE_PASS_DEPENDENCY(AAResultsWrapperPass)
++INITIALIZE_PASS_END(AIESinkPreheaderLoads, DEBUG_TYPE,
++                    "AIE sink preheader loads", false, false)
++
++FunctionPass *llvm::createAIESinkPreheaderLoads() {
++  return new AIESinkPreheaderLoads();
++}
+diff --git a/llvm/lib/Target/AIE/CMakeLists.txt b/llvm/lib/Target/AIE/CMakeLists.txt
+index 374517b48..09cb913e1 100644
+--- a/llvm/lib/Target/AIE/CMakeLists.txt
++++ b/llvm/lib/Target/AIE/CMakeLists.txt
+@@ -235,6 +235,7 @@ add_llvm_target(AIECodeGen
+    AIEOLPWARSolver.cpp
+    AIEOuterLoopPipeliner.cpp
+    AIEOutlineMemoryGEP.cpp
++   AIESinkPreheaderLoads.cpp
+    AIESiblingLoopVRegMerger.cpp
+    AIEWawRegRewriter.cpp
+    # aie1
+diff --git a/llvm/test/CodeGen/AIE/aie2ps/llc-pipeline-aie2ps.ll b/llvm/test/CodeGen/AIE/aie2ps/llc-pipeline-aie2ps.ll
+index 0d7a44dcb..050efc9a7 100644
+--- a/llvm/test/CodeGen/AIE/aie2ps/llc-pipeline-aie2ps.ll
++++ b/llvm/test/CodeGen/AIE/aie2ps/llc-pipeline-aie2ps.ll
+@@ -156,9 +156,11 @@
+ ; AIE-O1-NEXT:      Instrument function entry/exit with calls to e.g. mcount() (post inlining)
+ ; AIE-O1-NEXT:      Scalarize Masked Memory Intrinsics
+ ; AIE-O1-NEXT:      Expand reduction intrinsics
++; AIE-O1-NEXT:      Natural Loop Information
+ ; AIE-O1-NEXT:      Basic Alias Analysis (stateless AA impl)
+ ; AIE-O1-NEXT:      Function Alias Analysis Results
+-; AIE-O1-NEXT:      Natural Loop Information
++; AIE-O1-NEXT:      AIE sink preheader loads
++; AIE-O1-NEXT:      Function Alias Analysis Results
+ ; AIE-O1-NEXT:      Scalar Evolution Analysis
+ ; AIE-O1-NEXT:      GPU Load and Store Vectorizer
+ ; AIE-O1-NEXT:      CodeGen Prepare
+@@ -399,9 +401,11 @@
+ ; AIE-O23-NEXT:      Instrument function entry/exit with calls to e.g. mcount() (post inlining)
+ ; AIE-O23-NEXT:      Scalarize Masked Memory Intrinsics
+ ; AIE-O23-NEXT:      Expand reduction intrinsics
++; AIE-O23-NEXT:      Natural Loop Information
+ ; AIE-O23-NEXT:      Basic Alias Analysis (stateless AA impl)
+ ; AIE-O23-NEXT:      Function Alias Analysis Results
+-; AIE-O23-NEXT:      Natural Loop Information
++; AIE-O23-NEXT:      AIE sink preheader loads
++; AIE-O23-NEXT:      Function Alias Analysis Results
+ ; AIE-O23-NEXT:      Scalar Evolution Analysis
+ ; AIE-O23-NEXT:      GPU Load and Store Vectorizer
+ ; AIE-O3-NEXT:      TLS Variable Hoist
+diff --git a/llvm/test/CodeGen/AIE/aie2ps/sink-preheader-loads.ll b/llvm/test/CodeGen/AIE/aie2ps/sink-preheader-loads.ll
+new file mode 100644
+index 000000000..c1dd469ad
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/aie2ps/sink-preheader-loads.ll
+@@ -0,0 +1,131 @@
++; This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++; See https://llvm.org/LICENSE.txt for license information.
++; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++;
++; RUN: llc -mtriple=aie2ps -O2 -stop-after=aie-sink-preheader-loads %s -o - | FileCheck %s
++; RUN: llc -mtriple=aie2ps -O2 -stop-after=aie-sink-preheader-loads -aie-sink-preheader-loads-bytes=0 %s -o - \
++; RUN:   | FileCheck %s --check-prefix=OFF
++;
++; Thirteen invariant <64 x i8> loads (832 bytes, more than the 768-byte vector register file) sit in the
++; preheader of a loop: they move back next to their uses when the loop only stores to another (noalias)
++; object, and stay where LICM put them when the loop may write the loaded memory or the pass is off.
++
++; CHECK-LABEL: @sink_many(
++; CHECK:       loop:
++; CHECK-COUNT-13: = load <64 x i8>
++; CHECK-LABEL: @keep_clobbered(
++; CHECK:       loop:
++; CHECK-NOT:   = load <64 x i8>
++; CHECK:       ret void
++; OFF-LABEL:   @sink_many(
++; OFF:         loop:
++; OFF-NOT:     = load <64 x i8>
++; OFF:         ret void
++
++define void @sink_many(ptr noalias %a, ptr noalias %c, i32 %n) {
++entry:
++  br label %ph
++ph:
++  %p0 = getelementptr inbounds <64 x i8>, ptr %a, i32 0
++  %v0 = load <64 x i8>, ptr %p0, align 64
++  %p1 = getelementptr inbounds <64 x i8>, ptr %a, i32 1
++  %v1 = load <64 x i8>, ptr %p1, align 64
++  %p2 = getelementptr inbounds <64 x i8>, ptr %a, i32 2
++  %v2 = load <64 x i8>, ptr %p2, align 64
++  %p3 = getelementptr inbounds <64 x i8>, ptr %a, i32 3
++  %v3 = load <64 x i8>, ptr %p3, align 64
++  %p4 = getelementptr inbounds <64 x i8>, ptr %a, i32 4
++  %v4 = load <64 x i8>, ptr %p4, align 64
++  %p5 = getelementptr inbounds <64 x i8>, ptr %a, i32 5
++  %v5 = load <64 x i8>, ptr %p5, align 64
++  %p6 = getelementptr inbounds <64 x i8>, ptr %a, i32 6
++  %v6 = load <64 x i8>, ptr %p6, align 64
++  %p7 = getelementptr inbounds <64 x i8>, ptr %a, i32 7
++  %v7 = load <64 x i8>, ptr %p7, align 64
++  %p8 = getelementptr inbounds <64 x i8>, ptr %a, i32 8
++  %v8 = load <64 x i8>, ptr %p8, align 64
++  %p9 = getelementptr inbounds <64 x i8>, ptr %a, i32 9
++  %v9 = load <64 x i8>, ptr %p9, align 64
++  %p10 = getelementptr inbounds <64 x i8>, ptr %a, i32 10
++  %v10 = load <64 x i8>, ptr %p10, align 64
++  %p11 = getelementptr inbounds <64 x i8>, ptr %a, i32 11
++  %v11 = load <64 x i8>, ptr %p11, align 64
++  %p12 = getelementptr inbounds <64 x i8>, ptr %a, i32 12
++  %v12 = load <64 x i8>, ptr %p12, align 64
++  br label %loop
++loop:
++  %i = phi i32 [ 0, %ph ], [ %i.next, %loop ]
++  %s0 = add <64 x i8> %v0, %v1
++  %s1 = add <64 x i8> %s0, %v2
++  %s2 = add <64 x i8> %s1, %v3
++  %s3 = add <64 x i8> %s2, %v4
++  %s4 = add <64 x i8> %s3, %v5
++  %s5 = add <64 x i8> %s4, %v6
++  %s6 = add <64 x i8> %s5, %v7
++  %s7 = add <64 x i8> %s6, %v8
++  %s8 = add <64 x i8> %s7, %v9
++  %s9 = add <64 x i8> %s8, %v10
++  %s10 = add <64 x i8> %s9, %v11
++  %s11 = add <64 x i8> %s10, %v12
++  %q = getelementptr inbounds <64 x i8>, ptr %c, i32 %i
++  store <64 x i8> %s11, ptr %q, align 64
++  %i.next = add i32 %i, 1
++  %cmp = icmp slt i32 %i.next, %n
++  br i1 %cmp, label %loop, label %exit
++exit:
++  ret void
++}
++
++define void @keep_clobbered(ptr noalias %a, ptr noalias %c, i32 %n) {
++entry:
++  br label %ph
++ph:
++  %p0 = getelementptr inbounds <64 x i8>, ptr %a, i32 0
++  %v0 = load <64 x i8>, ptr %p0, align 64
++  %p1 = getelementptr inbounds <64 x i8>, ptr %a, i32 1
++  %v1 = load <64 x i8>, ptr %p1, align 64
++  %p2 = getelementptr inbounds <64 x i8>, ptr %a, i32 2
++  %v2 = load <64 x i8>, ptr %p2, align 64
++  %p3 = getelementptr inbounds <64 x i8>, ptr %a, i32 3
++  %v3 = load <64 x i8>, ptr %p3, align 64
++  %p4 = getelementptr inbounds <64 x i8>, ptr %a, i32 4
++  %v4 = load <64 x i8>, ptr %p4, align 64
++  %p5 = getelementptr inbounds <64 x i8>, ptr %a, i32 5
++  %v5 = load <64 x i8>, ptr %p5, align 64
++  %p6 = getelementptr inbounds <64 x i8>, ptr %a, i32 6
++  %v6 = load <64 x i8>, ptr %p6, align 64
++  %p7 = getelementptr inbounds <64 x i8>, ptr %a, i32 7
++  %v7 = load <64 x i8>, ptr %p7, align 64
++  %p8 = getelementptr inbounds <64 x i8>, ptr %a, i32 8
++  %v8 = load <64 x i8>, ptr %p8, align 64
++  %p9 = getelementptr inbounds <64 x i8>, ptr %a, i32 9
++  %v9 = load <64 x i8>, ptr %p9, align 64
++  %p10 = getelementptr inbounds <64 x i8>, ptr %a, i32 10
++  %v10 = load <64 x i8>, ptr %p10, align 64
++  %p11 = getelementptr inbounds <64 x i8>, ptr %a, i32 11
++  %v11 = load <64 x i8>, ptr %p11, align 64
++  %p12 = getelementptr inbounds <64 x i8>, ptr %a, i32 12
++  %v12 = load <64 x i8>, ptr %p12, align 64
++  br label %loop
++loop:
++  %i = phi i32 [ 0, %ph ], [ %i.next, %loop ]
++  %s0 = add <64 x i8> %v0, %v1
++  %s1 = add <64 x i8> %s0, %v2
++  %s2 = add <64 x i8> %s1, %v3
++  %s3 = add <64 x i8> %s2, %v4
++  %s4 = add <64 x i8> %s3, %v5
++  %s5 = add <64 x i8> %s4, %v6
++  %s6 = add <64 x i8> %s5, %v7
++  %s7 = add <64 x i8> %s6, %v8
++  %s8 = add <64 x i8> %s7, %v9
++  %s9 = add <64 x i8> %s8, %v10
++  %s10 = add <64 x i8> %s9, %v11
++  %s11 = add <64 x i8> %s10, %v12
++  %q = getelementptr inbounds <64 x i8>, ptr %a, i32 %i
++  store <64 x i8> %s11, ptr %q, align 64
++  %i.next = add i32 %i, 1
++  %cmp = icmp slt i32 %i.next, %n
++  br i1 %cmp, label %loop, label %exit
++exit:
++  ret void
++}
+-- 
+2.34.1
+

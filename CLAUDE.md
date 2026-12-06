@@ -650,8 +650,10 @@ byte-identical). The Qwen GEMV written without workarounds runs bit-exact at the
 
 `aiehlc.sh --use-llvm-aie` compiles `kernel.cc` with llvm-aie (Peano clang + lld) instead of chess; gemm_plan
 on VEK385: **85.3-85.5 %** (chess 87.0 %, unpatched llvm-aie 54.8 %), GOLDEN PASS, kernel compile 7.4 s vs ~130 s.
-Toolchain: `script/build_llvm_aie.sh` (nightly `f09f544d` + `thirdparty/llvm-aie-patches/0001`: accumulator-chain
-register hints in `AIE2PSRegisterInfo`), `LLVM_AIE_PATH`. The lld script comes from the bcf
+Toolchain: `script/build_llvm_aie.sh` (nightly `f09f544d` + `thirdparty/llvm-aie-patches/0001-0003`: accumulator-chain
+register hints in `AIE2PSRegisterInfo` incl. chain tails and fp32 accumulators, and the `AIESinkPreheaderLoads` pass), `LLVM_AIE_PATH`.
+One-core proof (`example/llvmaie/mmcore/`, `REPORT.md`): 7 kernels, none slower than the nightly, int8 2 x 4 unrolled
+-12 %, bf16 -22 %, int16 -3 %; gemm_plan 85.39 % with its kernel byte-identical to 0001. The lld script comes from the bcf
 (`script/bcf2ldscript.py`; the aie2ps stack grows up); TM writes use `write_tm` (`kernel_tm.h`); the plan runtime
 uses object-based buffer pointers, per-core tables and pointer-coupled locks under llvm-aie only
 (`aie_block_io_plan.h`) -- the chess `kernel.cc` is unchanged. Design + measured steps
