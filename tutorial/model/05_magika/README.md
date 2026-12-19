@@ -42,14 +42,15 @@ The code grows stage by stage, and the file names say where a file comes from:
 | `TM_N_<name>` | the file `TM_<name>` of stage M as stage N changes it; it lives in stage N's directory | `T7_vector_kernel/T6_7_main.cc` is `T6_main.cc` with T7's changes: the kernel it includes and the kernel it launches |
 
 A stage uses the files of the stages before it where they are (`#include "../T5_c_stages/T5_stages.h"`), so
-nothing is copied forward unchanged. Each tutorial shows the `diff` of every file it changes.
+nothing is copied forward unchanged. Each tutorial shows the `diff` of every file it changes. The `diff`
+command in the header comment of a main file is meant to be run in that file's directory.
 
 Three tools serve all stages and sit here, next to this README:
 
 | Tool | Use |
 |---|---|
 | `build.sh <stage> [rows cols]` | builds the stage (from T3 on): `work/t<stage>.elf`, or a PC program for T4 and T5 |
-| `run.sh <stage>` | loads `work/t<stage>.elf` on the board, keeps the console in `work/run_t<stage>.log`, shows the `[mk]` lines |
+| `run.sh <stage>` | loads `work/t<stage>.elf` on the board, keeps the console in `work/run_t<stage>.log`, shows the `[mk]` lines. The log holds the loader's own messages too, and some console lines twice; what `run.sh` prints is the program's output. The board is shared: a run waits when someone else is running (up to 30 minutes) |
 | `check.py <stage>` | the verification of the stage: prints `PASS stage N`, or one `FAIL` line per thing that is wrong |
 
 Everything a stage generates goes to `work/` (the model, the data header, logs, ELFs).
@@ -72,6 +73,8 @@ pyenv/bin/python -I -c "import numpy, onnx, onnxruntime, magika, pexpect; print(
 
 It prints `python ok 0.6.3`. Python is always called as `pyenv/bin/python -I`: `-I` keeps Python from
 importing code out of the current directory, because `work/` will hold files downloaded from the internet.
+The one exception is the first step of the Appendix: it runs a package of the aiehlc checkout from the
+checkout's own directory, so it is called without `-I`.
 `pexpect` is for the board loader (T3 and later).
 
 **The compiler and the board (T3 and later).** Two settings; T0 to T2 need neither.

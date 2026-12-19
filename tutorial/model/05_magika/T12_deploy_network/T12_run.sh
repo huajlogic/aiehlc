@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # T12_run.sh [client options]: from the magika tutorial directory.
 #   1. loads the boot image and work/t12.elf over JTAG (apppaltest.py without --netload); console -> work/run_t12.log
+#      (work/run_t12_files.log with --files)
 #   2. waits for the server's "[mk] NET listening" line
 #   3. runs T12_client.py against the board; the client's last request asks the board program to finish
 # The board's Ethernet cable ends at the lab host ($AIE2PS_LOCAL_TEST_BOX_IP). On another machine the client
@@ -13,6 +14,8 @@ set -e
 : "${AIE2PS_LOCAL_TEST_BOX_IP:?set AIE2PS_LOCAL_TEST_BOX_IP to the host of your board}"
 ELF=$PWD/work/t12.elf
 LOG=$PWD/work/run_t12.log
+# a run with your own files keeps its own log: run_t12.log and t12.json stay those of the test-set run, for check.py
+case " $* " in *" --files "*) LOG=$PWD/work/run_t12_files.log ;; esac
 PY=$PWD/pyenv/bin/python
 IP=${MK_NET_IP:-10.10.70.50}
 PORT=${MK_NET_PORT:-5201}

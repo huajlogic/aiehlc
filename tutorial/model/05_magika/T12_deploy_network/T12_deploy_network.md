@@ -127,6 +127,8 @@ your machine ── ssh ──> board's host ($AIE2PS_LOCAL_TEST_BOX_IP)
   machine that reaches that network. From another machine, `T12_run.sh` opens an ssh tunnel
   through the board's host (`ssh -L <local port>:10.10.70.50:5201 <board's host>`) and the
   client connects to `127.0.0.1:<local port>`. `MK_NET_DIRECT=1` connects straight to the board.
+  With the tunnel, the machine you work on needs no address in the board's network; the board's
+  host has one.
 - To test the cable while the ELF runs: `ping 10.10.70.50` from the board's host. lwIP answers.
 
 ### 2.4 lwIP in a bare-metal ELF
@@ -360,7 +362,8 @@ bash build.sh 12 4 4
 bash T12_deploy_network/T12_run.sh
 ```
 
-Your own files (a file or a directory; the labels are printed, nothing is compared):
+Your own files (a file or a directory; the labels are printed, nothing is compared; the console of
+this run goes to `work/run_t12_files.log`, so the verification still reads the test-set run):
 
 ```bash
 bash T12_deploy_network/T12_run.sh --files T12_deploy_network T5_c_stages
@@ -369,24 +372,25 @@ bash T12_deploy_network/T12_run.sh --files T12_deploy_network T5_c_stages
 ## 3. Results
 
 Build 2 minutes, run 3 minutes: the JTAG load power-cycles the board and programs the boot image.
+The first `build.sh 12` also compiles lwIP and prints `[netboot] building liblwip_a78.a (38 sources)`.
 
 ```text
 loading over JTAG (boot image, then the ELF): about a minute; console in work/run_t12.log
 [mk] NET listening on 10.10.70.50 port 5201
-tunnel: 127.0.0.1:33408 -> <host of the board> -> 10.10.70.50:5201
-connected to 127.0.0.1:33408 in 1.3 ms
+tunnel: 127.0.0.1:34878 -> <host of the board> -> 10.10.70.50:5201
+connected to 127.0.0.1:34878 in 2.7 ms
   BdfFontFile.py: python 0.999 (fp32: python)
   qt.py: python 1.000 (fp32: python)
   custom_doctests.py: python 0.969 (fp32: python)
   test_inputsplitter.py: python 1.000 (fp32: python)
   ImageChops.py: python 0.999 (fp32: python)
-144 files in 2 requests of up to 124: 0.105 s = 1369 files/s over TCP
+144 files in 2 requests of up to 124: 0.098 s = 1476 files/s over TCP
 labels equal to fp32: 144/144
 [mk] stage 12: server, mesh 4x4, up to 248 files per request
 [mk] stage 12: test file 0 is python (fp32: python)
 [mk] NET listening on 10.10.70.50 port 5201
-[mk] NET request 1: 124 files in 48.81 ms (4 launches), reply sent
-[mk] NET request 2: 20 files in 25.47 ms (4 launches), reply sent
+[mk] NET request 1: 124 files in 48.80 ms (4 launches), reply sent
+[mk] NET request 2: 20 files in 25.49 ms (4 launches), reply sent
 [mk] RESULT stage 12 mesh 4x4: 2 requests, 144 files served over TCP
 [mk] END stage 12
 ```
@@ -408,22 +412,23 @@ rtt min/avg/max/mdev = 3.620/20.772/49.005/20.116 ms
 - The rate is far below T10's. One A78 core does prefix, pack and tail here (the worker cores
   of T9 are not used), and the client's bytes go through an ssh tunnel.
 
-The second command, with eight files of these tutorials:
+The second command. This run was made before the two directories held their `.md` texts, so it shows
+eight files; with the texts there are ten, and the two texts are labelled `markdown`:
 
 ```text
-loading over JTAG (boot image, then the ELF): about a minute; console in work/run_t12.log
+loading over JTAG (boot image, then the ELF): about a minute; console in work/run_t12_files.log
 [mk] NET listening on 10.10.70.50 port 5201
-tunnel: 127.0.0.1:26109 -> <host of the board> -> 10.10.70.50:5201
-connected to 127.0.0.1:26109 in 1.8 ms
+tunnel: 127.0.0.1:23362 -> <host of the board> -> 10.10.70.50:5201
+connected to 127.0.0.1:23362 in 2.2 ms
   T12_client.py: python 0.998
   T12_net.c: c 0.987
   T12_net.h: c 0.997
-  T12_run.sh: shell 0.999
+  T12_run.sh: shell 0.998
   T6_12_main.cc: c 0.994
   T5_api.h: c 0.985
   T5_stages.h: c 0.964
   T5_x86.c: c 0.969
-8 files in 1 requests of up to 124: 0.029 s = 272 files/s over TCP
+8 files in 1 requests of up to 124: 0.028 s = 281 files/s over TCP
 [mk] stage 12: server, mesh 4x4, up to 248 files per request
 [mk] stage 12: test file 0 is python (fp32: python)
 [mk] NET listening on 10.10.70.50 port 5201
@@ -432,7 +437,9 @@ connected to 127.0.0.1:26109 in 1.8 ms
 [mk] END stage 12
 ```
 
-- In `work/`: `lwip/`, `net_a78/`, `t12.elf`, `run_t12.log`, `t12.json`.
+- In `work/`: `lwip/`, `net_a78/`, `t12.elf`, `run_t12.log`, `t12.json`, `run_t12_files.log`.
+- `T12_run.sh` returns when the loader has powered the board off, about half a minute after the
+  client's last line. On a shared board it first waits for its turn.
 - After a JTAG run the board is powered off. The next `run.sh` of an earlier stage loads the
   netload loader again by itself; that run takes a minute longer.
 
