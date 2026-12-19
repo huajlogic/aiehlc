@@ -50,7 +50,7 @@ Three tools serve all stages and sit here, next to this README:
 | Tool | Use |
 |---|---|
 | `build.sh <stage> [rows cols]` | builds the stage (from T3 on): `work/t<stage>.elf`, or a PC program for T4 and T5 |
-| `run.sh <stage>` | loads `work/t<stage>.elf` on the board, keeps the console in `work/run_t<stage>.log`, shows the `[mk]` lines. The log holds the loader's own messages too, and some console lines twice; what `run.sh` prints is the program's output. The board is shared: a run waits when someone else is running (up to 30 minutes) |
+| `run.sh <stage>` | loads `work/t<stage>.elf` on the board, keeps the console in `work/run_t<stage>.log`, shows the `[mk]` lines. The log holds the loader's own messages too, and some console lines twice; what `run.sh` prints is the program's output. The board is shared: a run waits when someone else is running (up to 30 minutes). A run that ends without its `[mk] END` line (`the run failed`, or `Max wait ... reached` in the log) was interrupted, for example by someone who restarted the board: run `run.sh <stage>` again |
 | `check.py <stage>` | the verification of the stage: prints `PASS stage N`, or one `FAIL` line per thing that is wrong |
 
 Everything a stage generates goes to `work/` (the model, the data header, logs, ELFs).
@@ -73,8 +73,6 @@ pyenv/bin/python -I -c "import numpy, onnx, onnxruntime, magika, pexpect; print(
 
 It prints `python ok 0.6.3`. Python is always called as `pyenv/bin/python -I`: `-I` keeps Python from
 importing code out of the current directory, because `work/` will hold files downloaded from the internet.
-The one exception is the first step of the Appendix: it runs a package of the aiehlc checkout from the
-checkout's own directory, so it is called without `-I`.
 `pexpect` is for the board loader (T3 and later).
 
 **The compiler and the board (T3 and later).** Two settings; T0 to T2 need neither.

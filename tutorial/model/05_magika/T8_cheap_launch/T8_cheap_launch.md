@@ -9,7 +9,7 @@ The same kernel, the same bits, with a launch cut from 93 ms to under 2 ms.
 In T7 the ARM core programs the array through the configuration bus at every launch: it loads
 the kernel on each core, writes the buffer descriptors of every DMA channel (each core reads 992
 rounds per launch), and feeds them while the cores run. The cores wait for it. Eight `#pragma`s
-at the top of the main file move that work off the bus (the table has six rows: its last row
+at the top of the main file move that work off the bus (the table has six rows: its second row
 holds three pragmas):
 
 | Pragma | What changes |
