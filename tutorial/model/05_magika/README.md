@@ -1,9 +1,10 @@
-# magika on the AIE, step by step: 12 tutorials
+# magika on the AIE, step by step: 12 tutorials and one on deployment
 
 Google's magika (`standard_v3_3`, 214 file types) tells the type of a file from its first and
 last 1024 bytes. These twelve tutorials put it on an AMD Versal AI Engine array with the
 **kernel-only** programming model of aiehlc. They start from the ONNX file and end at 18,000
-files per second on a 4x4 mesh of AIE cores. Each takes about 10 minutes.
+files per second on a 4x4 mesh of AIE cores. Each takes about 10 minutes. A thirteenth, T12, explains
+what is loaded on the board and gives the program a network port.
 
 | Tutorial | Purpose | Runs on | Result |
 |---|---|---|---|
@@ -19,6 +20,7 @@ files per second on a 4x4 mesh of AIE cores. Each takes about 10 minutes.
 | [T9 worker cores](T9_worker_cores/T9_worker_cores.md) | prefix and tail on the worker A78 cores | board | end-to-end files per second |
 | [T10 mesh 4x4](T10_mesh_4x4/T10_mesh_4x4.md) | 4x4 mesh, a faster prefix | board | 18,000 files per second |
 | [T11 scan](T11_scan/T11_scan.md) | scan your own files | board | labels equal to the magika package |
+| [T12 deploy and network](T12_deploy_network/T12_deploy_network.md) | what is built and loaded (boot image + ELF); a TCP port in the ELF with lwIP | board, host | a host application sends files to the board's fixed address and gets the labels |
 
 Every tutorial ends with a check against the one before it:
 
@@ -81,8 +83,10 @@ export AIE2PS_LOCAL_TEST_BOX_IP=<address>          # the host of your board, as 
 
 - `AIEHLC_DIR`: `build.sh` calls `$AIEHLC_DIR/script/aiehlc.sh`, which finds Vitis itself; the A78 cross
   compiler (`aarch64-none-elf-gcc`) that T4 uses comes with Vitis.
-- The board: `run.sh` loads an ELF with `$AIEHLC_DIR/script/test/apppaltest.py --netload`. Set the board up
-  as `doc/setup.md` of the repository says.
+- The board: `run.sh` loads an ELF with `$AIEHLC_DIR/script/test/apppaltest.py --netload`. The board must
+  have been programmed with its boot image (PDI); the loader does that itself when nothing answers.
+  [T12](T12_deploy_network/T12_deploy_network.md), section 2.2, lists the boot image of each board and
+  the steps to load the image and an ELF by hand.
 
 **TVM (T4 only).** T4 needs a Python with TVM 0.16 built with LLVM. Its first command,
 `bash T4_tvm_c/T4_setup_tvm.sh`, looks for one (`$MK_TVM_PYTHON` if you set it, then `./tvmenv`) and, when
